@@ -1,0 +1,94 @@
+extends RefCounted
+## Shared tuning values for the auto-battle demo.
+## Positions use the 960 x 640 viewport coordinate space.
+
+const ARENA := Rect2(205.0, 155.0, 700.0, 270.0)
+const FIELD_RECT := Rect2(176.0, 56.0, 760.0, 389.0)
+const DEPLOY_RECT := Rect2(230.0, 180.0, 300.0, 230.0)
+const DEPLOY_MIN_DISTANCE := 44.0
+const DRAG_RADIUS := 54.0
+
+const KATHERINE_START := Vector2(415.0, 310.0)
+const GRETA_START := Vector2(300.0, 360.0)
+const SLIME_A_START := Vector2(700.0, 210.0)
+const SLIME_B_START := Vector2(700.0, 370.0)
+const SLIME_C_START := Vector2(820.0, 210.0)
+const SLIME_D_START := Vector2(820.0, 370.0)
+
+const AGILITY := {"katherine": 32.0, "greta": 20.0, "slime_a": 18.0, "slime_b": 18.0, "slime_c": 18.0, "slime_d": 18.0}
+## Base movement was increased by 50%: 150 -> 225. The buffed range
+## (previously 160) scales by the same 1.5 factor: 225 -> 240.
+const MOVE_BASE := 225.0
+const MOVE_BUFFED := 240.0
+const MOVE_ANGLE_DEG := 30.0
+const MOVE_CHANCE_IN_RANGE := 0.80
+const MOVE_SPEED := 340.0
+const PATH_MAX_BOUNCES := 12
+
+const KATHERINE_MAX_HP := 70.0
+const KATHERINE_MAX_SHIELD := 35.0
+const KATHERINE_BUFF_TURNS := 3
+const KATHERINE_BUFF_DAMAGE := 1.5
+const GRETA_MAX_HP := 170.0
+## Four slimes; each now has half of the previous 180 HP (90 each).
+const SLIME_MAX_HP := 90.0
+
+## Dragon (ultimate) is now 30%. The remaining 70% keeps the old 5:4
+## poke/cat ratio, giving about 38.89% / 31.11% / 30%.
+const GRETA_WEIGHTS := {"poke": 0.3888888889, "cat": 0.3111111111, "dragon": 0.30}
+const KATHERINE_EXTRA_WEIGHTS := {"shield": 0.25, "buff": 0.25, "none": 0.50}
+
+## Every attack has a range. range is center-to-center, in viewport pixels.
+## The dragon ray's 99999 range means "the whole field": it is always in range
+## when aimed at a living target, and it is truncated visually by the arena.
+const SKILLS := {
+	"stab": {"name": "剑刺", "range": 135.0, "damage": 10.0, "kind": "single"},
+	"poke": {"name": "树枝戳戳", "range": 100.0, "damage": 5.0, "kind": "single"},
+	# The cat AoE radius is now two thirds of the previous 110: 73.333... px.
+	"cat": {"name": "黑猫投掷", "range": 330.0, "radius": 73.3333333333, "damage": 6.0, "kind": "cat"},
+	"dragon": {"name": "龙射线", "range": 99999.0, "width": 120.0, "damage": 24.0, "kind": "dragon"},
+	"bounce": {"name": "弹跳撞击", "range": 95.0, "damage": 4.0, "kind": "single"},
+}
+
+const CAT_AIR_TIME := 0.42
+const CAT_LAND_TIME := 0.16
+const CAT_SCRATCH_TIME := 0.16
+const CAT_FLEE_TIME := 0.30
+const CAT_RETURN_TIME := 0.38
+const CAT_FRAME_PX := 96
+const CAT_FRAME_COUNT := 4
+const CAT_DRAW_SIZE := 96.0
+
+const DRAGON_SUMMON_TIME := 0.45
+const DRAGON_BEAM_TIME := 0.48
+const DRAGON_FADE_TIME := 0.26
+const DRAGON_FRAME_PX := 120
+const DRAGON_DRAW_SIZE := 120.0
+
+const RESULT_DELAY := 0.35
+const SPEED_STEPS := [1.0, 2.0, 4.0]
+const LOG_LIMIT := 5
+
+## Single vertical sidebar on the left. 15 wide-but-short rows fit between
+## the top banner and the bottom HUD (y=52..448 next to the 960x640 viewport).
+const ORDER_PREVIEW := 15
+const ORDER_ORIGIN := Vector2(16.0, 56.0)
+const ORDER_CELL_SIZE := Vector2(148.0, 24.0)
+const ORDER_GAP := Vector2(0.0, 2.0)
+const ORDER_ANIM_TIME := 0.38
+
+const COLOR_BG := Color("182333")
+const COLOR_PANEL := Color("222b3a")
+const COLOR_FIELD := Color("77876c")
+const COLOR_CREAM := Color("eddbb7")
+const COLOR_GOLD := Color("ebc976")
+const COLOR_BLUE := Color("85c7e6")
+const COLOR_RED := Color("ff997a")
+const COLOR_MUTED := Color("98a3b4")
+const COLOR_GREEN := Color("69bf84")
+
+const KATHERINE_SHEET := "res://assets/characters/katherine.png"
+const GRETA_SHEET := "res://assets/characters/greta.png"
+const SLIME_SHEET := "res://Cute_Fantasy_Free/Enemies/Slime_Green.png"
+const CAT_SHEET := "res://assets/effects/cat_sheet.png"
+const DRAGON_SHEET := "res://assets/effects/dragon_sheet.png"
