@@ -3,6 +3,7 @@ extends RefCounted
 ## Positions use the 960 x 640 viewport coordinate space.
 
 const ARENA := Rect2(205.0, 155.0, 700.0, 270.0)
+const VIEWPORT_RECT := Rect2(0.0, 0.0, 960.0, 640.0)
 const FIELD_RECT := Rect2(176.0, 56.0, 760.0, 389.0)
 const DEPLOY_RECT := Rect2(230.0, 180.0, 300.0, 230.0)
 const DEPLOY_MIN_DISTANCE := 44.0

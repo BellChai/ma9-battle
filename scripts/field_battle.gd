@@ -1214,7 +1214,9 @@ func _draw_dragon() -> void:
 
 func _draw_dragon_beam() -> void:
 	var direction := _dragon_dir.normalized()
-	var end_pos := _clip_ray_to_rect(_dragon_origin, direction, Cfg.ARENA)
+	# The ray is infinite for hit detection and is drawn all the way to the
+	# viewport edge, crossing the whole arena and continuing outside the field.
+	var end_pos := _clip_ray_to_rect(_dragon_origin, direction, Cfg.VIEWPORT_RECT)
 	var length := _dragon_origin.distance_to(end_pos)
 	if length < 1.0:
 		return
