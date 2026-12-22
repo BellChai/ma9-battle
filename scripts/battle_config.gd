@@ -33,10 +33,16 @@ const GRETA_MAX_HP := 170.0
 ## Four slimes; each now has half of the previous 180 HP (90 each).
 const SLIME_MAX_HP := 90.0
 
-## Dragon (ultimate) is now 30%. The remaining 70% keeps the old 5:4
-## poke/cat ratio, giving about 38.89% / 31.11% / 30%.
-const GRETA_WEIGHTS := {"poke": 0.3888888889, "cat": 0.3111111111, "dragon": 0.30}
-const KATHERINE_EXTRA_WEIGHTS := {"shield": 0.25, "buff": 0.25, "none": 0.50}
+## Current skill roll: poke 20%, cat 50%, dragon 30%.
+const GRETA_WEIGHTS := {"poke": 0.20, "cat": 0.50, "dragon": 0.30}
+## Current extra-action roll: shield 40%, buff 40%, none 20%.
+const KATHERINE_EXTRA_WEIGHTS := {"shield": 0.40, "buff": 0.40, "none": 0.20}
+
+## Greta's AoE aim search samples a 10 x 9 = 90 point grid over the movable
+## arena, plus the current positions of living enemies within that skill's range.
+## Dragon ignores the range restriction on both grid points and enemy positions.
+const AOE_GRID_COLS := 10
+const AOE_GRID_ROWS := 9
 
 ## Every attack has a range. range is center-to-center, in viewport pixels.
 ## The dragon ray's 99999 range means "the whole field": it is always in range

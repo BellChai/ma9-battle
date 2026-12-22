@@ -52,7 +52,8 @@ func run() -> void:
 	_check(is_equal_approx(float(k.shield), 0.0), "Katherine starts with no shield until she rolls the extra action")
 	_check(is_equal_approx(float(k.agi), 32.0) and is_equal_approx(float(g.agi), 20.0) and is_equal_approx(float(sa.agi), 18.0) and is_equal_approx(float(sb.agi), 18.0) and is_equal_approx(float(sc.agi), 18.0) and is_equal_approx(float(sd.agi), 18.0), "original ma9 agility values are kept (32/20/18/18/18/18)")
 	_check(is_equal_approx(float(Cfg.KATHERINE_BUFF_DAMAGE), 1.5), "Katherine's buff now multiplies her own attack damage by 1.5 (+50%)")
-	_check(is_equal_approx(float(Cfg.GRETA_WEIGHTS.dragon), 0.30), "Greta's dragon ultimate weight is now 30%")
+	_check(is_equal_approx(float(Cfg.GRETA_WEIGHTS.poke), 0.20) and is_equal_approx(float(Cfg.GRETA_WEIGHTS.cat), 0.50) and is_equal_approx(float(Cfg.GRETA_WEIGHTS.dragon), 0.30), "Greta weights are poke 20% / cat 50% / dragon 30%")
+	_check(is_equal_approx(float(Cfg.KATHERINE_EXTRA_WEIGHTS.shield), 0.40) and is_equal_approx(float(Cfg.KATHERINE_EXTRA_WEIGHTS.buff), 0.40) and is_equal_approx(float(Cfg.KATHERINE_EXTRA_WEIGHTS.none), 0.20), "Katherine extra weights are shield 40% / buff 40% / none 20%")
 	_check(is_equal_approx(float(Cfg.MOVE_CHANCE_IN_RANGE), 0.80), "in-range move roll is now 80%")
 	_check(is_equal_approx(float(Cfg.MOVE_BASE), 225.0) and is_equal_approx(float(Cfg.MOVE_BUFFED), 240.0), "base movement is +50% (150 -> 225), buffed range follows as 160 -> 240")
 	_check(is_equal_approx(float(Cfg.SKILLS.cat.radius), 110.0 * 2.0 / 3.0), "cat AoE radius is two thirds of the previous 110")
@@ -80,11 +81,9 @@ func run() -> void:
 		for sid in slime_ids:
 			var sp: Dictionary = b._roll_plan(b._get_unit(sid))
 			if sp.skill != "bounce" or sp.extra != "none": slime_ok = false
-	_check(absf(k_counts.shield / 20000.0 - 0.25) < 0.015 and absf(k_counts.buff / 20000.0 - 0.25) < 0.015 and absf(k_counts.none / 20000.0 - 0.50) < 0.015, "Katherine extra roll is 25/25/50 (got %s)" % str(k_counts))
+	_check(absf(k_counts.shield / 20000.0 - 0.40) < 0.015 and absf(k_counts.buff / 20000.0 - 0.40) < 0.015 and absf(k_counts.none / 20000.0 - 0.20) < 0.012, "Katherine extra roll is 40/40/20 (got %s)" % str(k_counts))
 	_check(k_bad_skill == 0, "Katherine always follows the extra action with sword stab")
-	var expected_poke: float = 0.70 * 5.0 / 9.0
-	var expected_cat: float = 0.70 * 4.0 / 9.0
-	_check(absf(g_counts.poke / 20000.0 - expected_poke) < 0.015 and absf(g_counts.cat / 20000.0 - expected_cat) < 0.015 and absf(g_counts.dragon / 20000.0 - 0.30) < 0.012, "Greta roll is 30%% dragon and the remaining 70%% in the old 5:4 ratio (got %s)" % str(g_counts))
+	_check(absf(g_counts.poke / 20000.0 - 0.20) < 0.012 and absf(g_counts.cat / 20000.0 - 0.50) < 0.015 and absf(g_counts.dragon / 20000.0 - 0.30) < 0.012, "Greta skill roll is 20/50/30 (got %s)" % str(g_counts))
 	_check(g_bad_extra == 0 and slime_ok, "Greta has no extra and all four slimes only roll bounce")
 
 	# --- Reflection and pass-through movement -----------------------------
@@ -163,6 +162,40 @@ func run() -> void:
 	k.pos = Vector2(525.0, 320.0) # simulate the end of a 225-distance move toward A
 	var new_target: Dictionary = b._retarget_after_move(k, old_target)
 	_check(new_target.id == "slime_b" and b._can_hit(k, new_target, Cfg.SKILLS.stab), "after moving, the nearest enemy is selected again and range is checked against the new nearest")
+
+	# --- Greta AoE aim search: grid + enemy candidates, max net damage ----
+	b = await _load_arena()
+	k = b._get_unit("katherine"); g = b._get_unit("greta")
+	sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	var grid_points: Array[Vector2] = b._make_aoe_grid()
+	_check(grid_points.size() == int(Cfg.AOE_GRID_COLS) * int(Cfg.AOE_GRID_ROWS) and int(Cfg.AOE_GRID_COLS) * int(Cfg.AOE_GRID_ROWS) <= 100, "AoE aim search uses a 10 x 9 = 90 point grid (at most 100)")
+	# Cat: both reachable slimes are close together; allies are far, so best net = 12.
+	g.pos = Vector2(450.0, 300.0)
+	sa.pos = Vector2(680.0, 300.0)
+	sb.pos = Vector2(690.0, 320.0)
+	sc.pos = Vector2(860.0, 200.0)
+	sd.pos = Vector2(860.0, 400.0)
+	k.pos = Vector2(300.0, 360.0)
+	var cat_aim: Dictionary = b._best_aoe_aim(g, "cat")
+	_check(not cat_aim.is_empty() and int(cat_aim.enemy_hits) == 2 and int(cat_aim.ally_hits) == 0 and int(cat_aim.score) == 12 and cat_aim.point.distance_to(g.pos) <= float(Cfg.SKILLS.cat.range) + 0.01, "cat picks a landing point in range that hits both clustered slimes for net 12 and no friendly fire")
+	# Dragon: all four slimes line up along y~300-340; a horizontal ray hits all four and misses K.
+	g.pos = Vector2(300.0, 320.0)
+	sa.pos = Vector2(650.0, 300.0)
+	sb.pos = Vector2(660.0, 320.0)
+	sc.pos = Vector2(660.0, 340.0)
+	sd.pos = Vector2(800.0, 320.0)
+	k.pos = Vector2(500.0, 420.0)
+	var dragon_aim: Dictionary = b._best_aoe_aim(g, "dragon")
+	_check(not dragon_aim.is_empty() and int(dragon_aim.enemy_hits) == 4 and int(dragon_aim.ally_hits) == 0 and int(dragon_aim.score) == 96, "dragon ray scores every victim along the full beam and picks a direction hitting all four slimes without K")
+	# If no cat candidate in range can hit any enemy, the AI must pass instead of wasting an aim.
+	g.pos = Vector2(250.0, 300.0)
+	sa.pos = Vector2(850.0, 180.0)
+	sb.pos = Vector2(850.0, 240.0)
+	sc.pos = Vector2(850.0, 300.0)
+	sd.pos = Vector2(850.0, 360.0)
+	k.pos = Vector2(250.0, 400.0)
+	var no_aim: Dictionary = b._best_aoe_aim(g, "cat")
+	_check(no_aim.is_empty(), "cat finds no eligible landing point when all enemies are out of range, so the turn passes")
 
 	# --- Precomputed action order -----------------------------------------
 	b = await _load_arena()

@@ -360,6 +360,94 @@ func _pick_nearest_enemy(unit: Dictionary) -> Dictionary:
 	return candidates[rng.randi_range(0, candidates.size() - 1)]
 
 
+func _make_aoe_grid() -> Array[Vector2]:
+	var points: Array[Vector2] = []
+	var cols := int(Cfg.AOE_GRID_COLS)
+	var rows := int(Cfg.AOE_GRID_ROWS)
+	for row in range(rows):
+		var ty: float = 0.0 if rows <= 1 else float(row) / float(rows - 1)
+		for col in range(cols):
+			var tx: float = 0.0 if cols <= 1 else float(col) / float(cols - 1)
+			points.append(Vector2(
+				Cfg.ARENA.position.x + tx * Cfg.ARENA.size.x,
+				Cfg.ARENA.position.y + ty * Cfg.ARENA.size.y
+			))
+	return points
+
+
+func _aoe_candidate_positions(unit: Dictionary, skill_key: String) -> Array[Vector2]:
+	var candidates: Array[Vector2] = []
+	var limit := INF
+	if skill_key == "cat":
+		limit = float(Cfg.SKILLS.cat.range)
+	# Candidate landing/aim points: grid points inside the skill range, plus
+	# positions of living enemies inside the range. Dragon has no range limit.
+	for point in _make_aoe_grid():
+		if point.distance_to(unit.pos) <= limit + 0.001:
+			candidates.append(point)
+	for other in units:
+		if not other.alive or other.team == unit.team:
+			continue
+		if other.pos.distance_to(unit.pos) <= limit + 0.001:
+			candidates.append(other.pos)
+	return candidates
+
+
+func _aoe_victims_for_point(unit: Dictionary, skill_key: String, point: Vector2) -> Array[Dictionary]:
+	if skill_key == "cat":
+		return _cat_victims(point, float(Cfg.SKILLS.cat.radius))
+	if skill_key == "dragon":
+		var direction: Vector2 = point - unit.pos
+		if direction.length() < 0.001:
+			return []
+		return _dragon_victims(str(unit.id), unit.pos, direction.normalized(), float(Cfg.SKILLS.dragon.width))
+	return []
+
+
+func _score_aoe_victims(unit: Dictionary, victims: Array[Dictionary], per_target_damage: float) -> Dictionary:
+	var enemies_hit := 0
+	var allies_hit := 0
+	for victim in victims:
+		if victim.team == unit.team:
+			allies_hit += 1
+		else:
+			enemies_hit += 1
+	var damage := int(floor(per_target_damage + 0.00001))
+	return {
+		"enemy_hits": enemies_hit,
+		"ally_hits": allies_hit,
+		"enemy_damage": enemies_hit * damage,
+		"ally_damage": allies_hit * damage,
+		"score": (enemies_hit - allies_hit) * damage,
+	}
+
+
+func _best_aoe_aim(unit: Dictionary, skill_key: String) -> Dictionary:
+	# Pick the landing point / ray direction with the highest net damage:
+	# damage to enemies minus damage to same-team units (including Greta
+	# herself for the cat). Only candidates that hit at least one enemy are
+	# eligible; if none exist the turn becomes an intentional pass.
+	var per_target := float(Cfg.SKILLS[skill_key].damage)
+	var best_score := -1000000
+	var best_points: Array[Vector2] = []
+	for point in _aoe_candidate_positions(unit, skill_key):
+		var victims: Array[Dictionary] = _aoe_victims_for_point(unit, skill_key, point)
+		var info: Dictionary = _score_aoe_victims(unit, victims, per_target)
+		if int(info.enemy_hits) <= 0:
+			continue
+		if int(info.score) > best_score:
+			best_score = int(info.score)
+			best_points.clear()
+			best_points.append(point)
+		elif int(info.score) == best_score:
+			best_points.append(point)
+	if best_points.is_empty():
+		return {}
+	var chosen_point: Vector2 = best_points[rng.randi_range(0, best_points.size() - 1)]
+	var chosen_info: Dictionary = _score_aoe_victims(unit, _aoe_victims_for_point(unit, skill_key, chosen_point), per_target)
+	chosen_info["point"] = chosen_point
+	return chosen_info
+
 func _retarget_after_move(unit: Dictionary, previous_target: Dictionary) -> Dictionary:
 	# Always ask for the nearest living enemy again from the current position.
 	# The target picked before moving only decides whether/how we move.
@@ -413,17 +501,29 @@ func _run_turn(unit_id: String) -> void:
 		if mode != "battle":
 			return
 
-	# Re-evaluate the nearest living enemy from the new position. The pre-move
-	# target is not guaranteed to be the nearest one after a random move.
-	var cast_target: Dictionary = _retarget_after_move(unit, target)
-	# Range is checked against the newly selected target. A chosen skill that
-	# still cannot hit is simply skipped (the intentional empty turn).
-	if not cast_target.is_empty() and _can_hit(unit, cast_target, skill):
+	var cast_target: Dictionary = {}
+	var cast_possible := false
+	var is_aoe_attack: bool = unit.id == "greta" and skill_key in ["cat", "dragon"]
+	if is_aoe_attack:
+		# Greta's AoE attacks choose a new aim point from the post-move position
+		# by maximizing net damage, rather than simply aiming at the nearest enemy.
+		var aim: Dictionary = _best_aoe_aim(unit, skill_key)
+		if not aim.is_empty():
+			cast_target = {"pos": aim.point, "id": "aim", "name": "落点"}
+			cast_possible = true
+			_log("%s【%s】选择落点：敌伤 %d − 友伤 %d ＝ 净伤 %d。" % [unit.name, skill.name, int(aim.enemy_damage), int(aim.ally_damage), int(aim.score)], Cfg.COLOR_BLUE)
+	else:
+		# Katherine, Greta's poke and all slimes keep the old flow: reselect the
+		# nearest enemy from the new position, then check the chosen skill's range.
+		cast_target = _retarget_after_move(unit, target)
+		cast_possible = not cast_target.is_empty() and _can_hit(unit, cast_target, skill)
+	if cast_possible:
 		await _cast_skill(unit, cast_target, skill_key)
 	else:
-		_log("%s的【%s】距离不足，本回合空过。" % [unit.name, skill.name], Cfg.COLOR_MUTED)
-		DamageText.pop_ex(self, unit.pos, "距离不足", Cfg.COLOR_MUTED, 20, Vector2(0, 8))
-		_set_banner("%s的回合 · 距离不足，空过" % unit.name)
+		var miss_text := "没有可命中的落点" if is_aoe_attack else "距离不足"
+		_log("%s的【%s】%s，本回合空过。" % [unit.name, skill.name, miss_text], Cfg.COLOR_MUTED)
+		DamageText.pop_ex(self, unit.pos, ("无落点" if is_aoe_attack else "距离不足"), Cfg.COLOR_MUTED, 20, Vector2(0, 8))
+		_set_banner("%s的回合 · %s，空过" % [unit.name, miss_text])
 		await _wait(0.42)
 
 	# A buff turn is counted including the turn on which it was cast.
