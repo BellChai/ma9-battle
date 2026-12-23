@@ -45,6 +45,34 @@ const KATHERINE_EXTRA_WEIGHTS := {"shield": 0.40, "buff": 0.40, "none": 0.20}
 const AOE_GRID_COLS := 10
 const AOE_GRID_ROWS := 9
 
+## Unit collision / push tuning.
+## Only opposing teams collide. A heavier mover pushes a lighter opponent
+## sideways by PUSH_DISTANCE (one 52px body width); others bounce off it.
+const BODY_RADIUS := 26.0
+const PUSH_DISTANCE := 52.0
+const MAX_COLLISION_EVENTS := 64
+const UNIT_MASS := {
+	"katherine": 5.0,
+	"greta": 2.0,
+	"slime_a": 3.0,
+	"slime_b": 3.0,
+	"slime_c": 3.0,
+	"slime_d": 3.0,
+}
+
+## Reusable protection relation data. Every protector in a group competes for
+## the highest-weight guard points on the ring around its protected unit.
+## A unit is only assigned to one group (first valid group wins).
+const PROTECTION_GROUPS := [
+	{
+		"protected": "greta",
+		"protectors": ["katherine"],
+		"radius": 120.0,
+		"points": 36,
+		"sigma": 35.0,
+	},
+]
+
 ## Every attack has a range. range is center-to-center, in viewport pixels.
 ## The dragon ray's 99999 range means "the whole field": it is always in range
 ## when aimed at a living target, and it is truncated visually by the arena.

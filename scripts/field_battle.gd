@@ -35,6 +35,11 @@ var _order_anim_new: Array[String] = []
 var _order_anim_targets: Array[int] = []
 var _order_anim_survivors := 0
 
+# Protection assignments: protector id -> {point, protected_id, protected_name}
+var guard_assignments: Dictionary = {}
+var _active_move_pushes: Array[Dictionary] = []
+var _active_move_next_push := 0
+
 var katherine_visual: Node
 var greta_visual: Node
 var k_body: Node2D
@@ -80,6 +85,7 @@ func _ready() -> void:
 	Engine.time_scale = 1.0
 	rng.randomize()
 	_setup_units()
+	_recompute_guard_assignments()
 	order_queue = _simulate_order(int(Cfg.ORDER_PREVIEW))
 	_setup_visuals()
 	_build_ui()
@@ -123,6 +129,8 @@ func _make_unit(id: String, display_name: String, team: String, start_pos: Vecto
 		"hit_flash": 0.0,
 		"anim_state": "idle",
 		"anim_clock": 0.0,
+		"mass": float(Cfg.UNIT_MASS[id]),
+		"body_radius": float(Cfg.BODY_RADIUS),
 	}
 
 
@@ -448,6 +456,353 @@ func _best_aoe_aim(unit: Dictionary, skill_key: String) -> Dictionary:
 	chosen_info["point"] = chosen_point
 	return chosen_info
 
+# ---------------------------------------------------------------------------
+# Reusable protection / guard-position assignment
+# ---------------------------------------------------------------------------
+
+func _inside_arena(p: Vector2) -> bool:
+	return p.x >= Cfg.ARENA.position.x - 0.01 and p.x <= Cfg.ARENA.end.x + 0.01 and p.y >= Cfg.ARENA.position.y - 0.01 and p.y <= Cfg.ARENA.end.y + 0.01
+
+
+func _guard_ring_points(center: Vector2, radius: float, count: int) -> Array[Vector2]:
+	var points: Array[Vector2] = []
+	if count <= 0:
+		return points
+	for i in range(count):
+		var angle := TAU * float(i) / float(count)
+		var point := center + Vector2(cos(angle), sin(angle)) * radius
+		if _inside_arena(point):
+			points.append(point)
+	return points
+
+
+func _guard_point_weights(protected_unit: Dictionary, points: Array[Vector2], radius: float, sigma: float) -> Array[float]:
+	var weights: Array[float] = []
+	weights.resize(points.size())
+	weights.fill(0.0)
+	var safe_sigma := maxf(sigma, 0.001)
+	for other in units:
+		if not other.alive or other.team == protected_unit.team:
+			continue
+		var toward: Vector2 = other.pos - protected_unit.pos
+		if toward.length() < 0.001:
+			continue
+		# Where the enemy-to-protected straight path crosses the guard ring.
+		var crossing: Vector2 = protected_unit.pos + toward.normalized() * radius
+		for i in range(points.size()):
+			var d: float = points[i].distance_to(crossing)
+			weights[i] += exp(-(d * d) / (2.0 * safe_sigma * safe_sigma))
+	return weights
+
+
+func _recompute_guard_assignments() -> void:
+	guard_assignments.clear()
+	var already_assigned: Dictionary = {}
+	for relation in Cfg.PROTECTION_GROUPS:
+		var protected_id := str(relation.protected)
+		var protected_unit := _get_unit(protected_id)
+		if protected_unit.is_empty() or not protected_unit.alive:
+			continue
+		var protectors: Array[Dictionary] = []
+		for raw_id in relation.protectors:
+			var protector_id := str(raw_id)
+			if already_assigned.has(protector_id):
+				continue
+			var protector := _get_unit(protector_id)
+			if protector.is_empty() or not protector.alive:
+				continue
+			protectors.append(protector)
+		if protectors.is_empty():
+			continue
+		var radius := float(relation.radius)
+		var all_points := _guard_ring_points(protected_unit.pos, radius, int(relation.points))
+		if all_points.is_empty():
+			continue
+		var weights := _guard_point_weights(protected_unit, all_points, radius, float(relation.sigma))
+		var ranked: Array[int] = []
+		for i in range(all_points.size()):
+			ranked.append(i)
+		ranked.sort_custom(func(a: int, b: int) -> bool: return weights[a] > weights[b])
+		var take := mini(protectors.size(), ranked.size())
+		var top_points: Array[Vector2] = []
+		for i in range(take):
+			top_points.append(all_points[ranked[i]])
+		if top_points.is_empty():
+			continue
+		var assignment := _assign_guard_points(protectors, top_points)
+		for protector in protectors:
+			if assignment.has(protector.id):
+				guard_assignments[protector.id] = {
+					"point": assignment[protector.id],
+					"protected_id": protected_id,
+					"protected_name": str(protected_unit.name),
+				}
+				already_assigned[protector.id] = true
+
+
+func _assign_guard_points(protectors: Array[Dictionary], points: Array[Vector2]) -> Dictionary:
+	var result: Dictionary = {}
+	if protectors.is_empty() or points.is_empty():
+		return result
+	var cost: Array = []
+	if protectors.size() <= points.size():
+		# One point per protector; rectangles are filled with the closest alternatives.
+		for protector in protectors:
+			var row: Array[float] = []
+			for point in points:
+				row.append(protector.pos.distance_to(point))
+			cost.append(row)
+		var matching := _hungarian_min_cost(cost)
+		for i in range(matching.size()):
+			if matching[i] >= 0:
+				result[protectors[i].id] = points[matching[i]]
+	else:
+		# More protectors than valid points: transpose so every point gets the best protector.
+		for point in points:
+			var row2: Array[float] = []
+			for protector in protectors:
+				row2.append(protector.pos.distance_to(point))
+			cost.append(row2)
+		var matching2 := _hungarian_min_cost(cost)
+		for i in range(matching2.size()):
+			if matching2[i] >= 0:
+				result[protectors[matching2[i]].id] = points[i]
+	return result
+
+
+func _hungarian_min_cost(cost: Array) -> Array[int]:
+	# Rectangular Hungarian algorithm (rows <= columns). Returns the matched
+	# column for each row, minimising the total cost in O(rows^2 * columns).
+	# A dozen guards is only a few thousand operations per recompute.
+	var matching: Array[int] = []
+	var n := cost.size()
+	if n == 0:
+		return matching
+	var m: int = cost[0].size()
+	if m < n:
+		return matching
+	var u: Array[float] = []
+	u.resize(n + 1)
+	u.fill(0.0)
+	var v: Array[float] = []
+	v.resize(m + 1)
+	v.fill(0.0)
+	var p: Array[int] = []
+	p.resize(m + 1)
+	p.fill(0)
+	var way: Array[int] = []
+	way.resize(m + 1)
+	way.fill(0)
+	for i in range(1, n + 1):
+		p[0] = i
+		var j0 := 0
+		var minv: Array[float] = []
+		minv.resize(m + 1)
+		minv.fill(INF)
+		var used: Array[bool] = []
+		used.resize(m + 1)
+		used.fill(false)
+		while true:
+			used[j0] = true
+			var i0: int = p[j0]
+			var delta := INF
+			var j1 := -1
+			for j in range(1, m + 1):
+				if used[j]:
+					continue
+				var cur: float = float(cost[i0 - 1][j - 1]) - u[i0] - v[j]
+				if cur < minv[j]:
+					minv[j] = cur
+					way[j] = j0
+				if minv[j] < delta:
+					delta = minv[j]
+					j1 = j
+			if j1 < 0:
+				break
+			for j in range(0, m + 1):
+				if used[j]:
+					u[p[j]] += delta
+					v[j] -= delta
+				else:
+					minv[j] -= delta
+			j0 = j1
+			if p[j0] == 0:
+				break
+		while true:
+			var j_prev: int = way[j0]
+			p[j0] = p[j_prev]
+			j0 = j_prev
+			if j0 == 0:
+				break
+	matching.resize(n)
+	matching.fill(-1)
+	for j in range(1, m + 1):
+		if p[j] > 0:
+			matching[p[j] - 1] = j - 1
+	return matching
+
+
+# ---------------------------------------------------------------------------
+# Weighted unit collision movement
+# ---------------------------------------------------------------------------
+
+func _simulate_collision_move(unit: Dictionary, direction: Vector2, distance: float) -> Dictionary:
+	# Trace one move with arena-wall reflection (mirror bounce) and opposing-team
+	# circle collisions. Same-team units are ignored. A heavier mover pushes a
+	# lighter opponent one body width to the side of its path and keeps going;
+	# a lighter/equal mover reflects off the heavier body like a wall.
+	# Returns the drawable path plus push events ordered by travelled distance.
+	var path: Array[Vector2] = [unit.pos]
+	var pushes: Array[Dictionary] = []
+	if distance <= 0.0001 or direction.length() <= 0.0001:
+		return {"path": path, "pushes": pushes}
+	var p: Vector2 = unit.pos
+	var d: Vector2 = direction.normalized()
+	var remaining: float = distance
+	var covered := 0.0
+	var pushed_ids: Dictionary = {}
+	var min_x: float = Cfg.ARENA.position.x
+	var max_x: float = Cfg.ARENA.end.x
+	var min_y: float = Cfg.ARENA.position.y
+	var max_y: float = Cfg.ARENA.end.y
+	var step := 0
+	while remaining > 0.0001 and step < int(Cfg.MAX_COLLISION_EVENTS):
+		step += 1
+		var tw_x := INF
+		var tw_y := INF
+		if d.x > 0.000001:
+			tw_x = (max_x - p.x) / d.x
+		elif d.x < -0.000001:
+			tw_x = (min_x - p.x) / d.x
+		if d.y > 0.000001:
+			tw_y = (max_y - p.y) / d.y
+		elif d.y < -0.000001:
+			tw_y = (min_y - p.y) / d.y
+		var t_wall: float = minf(tw_x, tw_y)
+		var t_push := INF
+		var t_bounce := INF
+		var push_opp: Dictionary = {}
+		var bounce_opp: Dictionary = {}
+		for other in units:
+			if other.id == unit.id or not other.alive or other.team == unit.team:
+				continue
+			var rsum: float = float(unit.body_radius) + float(other.body_radius)
+			var f: Vector2 = p - other.pos
+			var c: float = f.length_squared() - rsum * rsum
+			if float(unit.mass) > float(other.mass):
+				if pushed_ids.has(other.id):
+					continue
+				if c <= 0.0001:
+					if t_push > 0.0:
+						t_push = 0.0
+						push_opp = other
+				else:
+					var b: float = f.dot(d)
+					if b < 0.0:
+						var disc: float = b * b - c
+						if disc >= 0.0:
+							var hit: float = -b - sqrt(disc)
+							if hit >= -0.0001 and hit < t_push:
+								t_push = maxf(hit, 0.0)
+								push_opp = other
+			else:
+				if c > 0.0001:
+					var b2: float = f.dot(d)
+					if b2 < 0.0:
+						var disc2: float = b2 * b2 - c
+						if disc2 >= 0.0:
+							var hit2: float = -b2 - sqrt(disc2)
+							if hit2 >= -0.0001 and hit2 < t_bounce:
+								t_bounce = maxf(hit2, 0.0)
+								bounce_opp = other
+		var ev_type := ""
+		var ev_t := INF
+		if t_bounce <= remaining + 0.000001:
+			ev_type = "bounce"
+			ev_t = t_bounce
+		if t_push <= remaining + 0.000001 and t_push < ev_t - 0.000001:
+			ev_type = "push"
+			ev_t = t_push
+		if t_wall <= remaining + 0.000001 and t_wall < ev_t - 0.000001:
+			ev_type = "wall"
+			ev_t = t_wall
+		if ev_type == "":
+			p += d * remaining
+			covered += remaining
+			remaining = 0.0
+			_append_path_point(path, p)
+			break
+		if ev_type == "wall" and ev_t <= 0.000001:
+			# Already at the boundary and pointing out: flip the outward component.
+			if tw_x <= t_wall + 0.00001 and absf(d.x) > 0.000001:
+				d.x = -d.x
+			if tw_y <= t_wall + 0.00001 and absf(d.y) > 0.000001:
+				d.y = -d.y
+			p = _clamp_to_arena(p)
+			continue
+		ev_t = maxf(ev_t, 0.0)
+		if ev_type == "push":
+			p += d * ev_t
+			covered += ev_t
+			remaining -= ev_t
+			_append_path_point(path, p)
+			pushed_ids[push_opp.id] = true
+			var rel: Vector2 = push_opp.pos - p
+			var cross: float = d.x * rel.y - d.y * rel.x
+			var side := 1.0
+			if cross > 0.0001:
+				side = 1.0
+			elif cross < -0.0001:
+				side = -1.0
+			else:
+				side = 1.0 if rng.randf() < 0.5 else -1.0
+			var perp := Vector2(-d.y, d.x)
+			var new_pos: Vector2 = _clamp_to_arena(push_opp.pos + perp * side * float(Cfg.PUSH_DISTANCE))
+			pushes.append({
+				"unit": push_opp,
+				"unit_id": push_opp.id,
+				"by_name": str(unit.name),
+				"at_distance": covered,
+				"new_pos": new_pos,
+				"delta": new_pos - push_opp.pos,
+			})
+			continue
+		if ev_type == "bounce":
+			p += d * ev_t
+			covered += ev_t
+			remaining -= ev_t
+			_append_path_point(path, p)
+			var normal: Vector2 = p - bounce_opp.pos
+			if normal.length() > 0.001:
+				normal = normal.normalized()
+				# Reflect the velocity across the collision tangent (normal from obstacle to mover).
+				d = d - 2.0 * d.dot(normal) * normal
+			else:
+				d = -d
+			continue
+		# Positive-time wall mirror reflection.
+		p += d * ev_t
+		covered += ev_t
+		remaining -= ev_t
+		if tw_x <= ev_t + 0.00001 and absf(d.x) > 0.000001:
+			d.x = -d.x
+			p.x = max_x if p.x > (min_x + max_x) * 0.5 else min_x
+		if tw_y <= ev_t + 0.00001 and absf(d.y) > 0.000001:
+			d.y = -d.y
+			p.y = max_y if p.y > (min_y + max_y) * 0.5 else min_y
+		p = _clamp_to_arena(p)
+		_append_path_point(path, p)
+	if remaining > 0.0001:
+		p += d * remaining
+		_append_path_point(path, p)
+	return {"path": path, "pushes": pushes}
+
+func _guard_direction(unit: Dictionary, guard_point: Vector2) -> Vector2:
+	var base_angle: float = (guard_point - unit.pos).angle()
+	var angle: float = base_angle + deg_to_rad(rng.randf_range(-Cfg.MOVE_ANGLE_DEG, Cfg.MOVE_ANGLE_DEG))
+	return Vector2.from_angle(angle)
+
+
 func _retarget_after_move(unit: Dictionary, previous_target: Dictionary) -> Dictionary:
 	# Always ask for the nearest living enemy again from the current position.
 	# The target picked before moving only decides whether/how we move.
@@ -482,22 +837,43 @@ func _run_turn(unit_id: String) -> void:
 		return
 	var can_hit_now := _can_hit(unit, target, skill)
 	var max_move: float = _max_move_for(unit)
-	var should_move := not can_hit_now
+	var should_move := false
 	var move_distance := 0.0
-	if should_move:
-		move_distance = max_move
-	elif rng.randf() < float(Cfg.MOVE_CHANCE_IN_RANGE):
-		should_move = true
-		move_distance = rng.randf_range(0.0, max_move)
+	var move_direction := Vector2.ZERO
+	var guard_info: Dictionary = guard_assignments.get(unit_id, {})
+	var using_guard_move := false
+	if not guard_info.is_empty():
+		# Guardian strategy: the assigned guard point on the protection ring is the
+		# movement target, but the direction keeps the same ±30° random deviation
+		# as the normal movement rule. Never chase farther than the guard point.
+		var guard_point: Vector2 = guard_info.point
+		var to_guard: Vector2 = guard_point - unit.pos
+		if to_guard.length() > 0.5:
+			should_move = true
+			move_distance = minf(max_move, to_guard.length())
+			move_direction = _guard_direction(unit, guard_point)
+			using_guard_move = true
+	else:
+		# Default movement strategy (Greta, slimes, and any unassigned unit).
+		should_move = not can_hit_now
+		if should_move:
+			move_distance = max_move
+		elif rng.randf() < float(Cfg.MOVE_CHANCE_IN_RANGE):
+			should_move = true
+			move_distance = rng.randf_range(0.0, max_move)
+		if should_move and move_distance > 0.0:
+			var base_angle: float = (target.pos - unit.pos).angle()
+			var angle := base_angle + deg_to_rad(rng.randf_range(-Cfg.MOVE_ANGLE_DEG, Cfg.MOVE_ANGLE_DEG))
+			move_direction = Vector2.from_angle(angle)
 
 	if should_move and move_distance > 0.0:
-		var base_angle: float = (target.pos - unit.pos).angle()
-		var angle := base_angle + deg_to_rad(rng.randf_range(-Cfg.MOVE_ANGLE_DEG, Cfg.MOVE_ANGLE_DEG))
-		var direction := Vector2.from_angle(angle)
-		var path := _move_with_reflection(unit.pos, direction, move_distance)
-		_log("%s 沿随机偏角移动 %.0f。" % [unit.name, move_distance], Cfg.COLOR_BLUE)
+		if using_guard_move:
+			_log("%s 前往%s身边的护卫点。" % [unit.name, str(guard_info.protected_name)], Cfg.COLOR_BLUE)
+		else:
+			_log("%s 沿随机偏角移动 %.0f。" % [unit.name, move_distance], Cfg.COLOR_BLUE)
 		_set_banner("%s的回合 · %s · 移动中…" % [unit.name, intent])
-		await _animate_move(unit, path)
+		var movement: Dictionary = _simulate_collision_move(unit, move_direction, move_distance)
+		await _animate_move(unit, movement.path, movement.pushes)
 		if mode != "battle":
 			return
 
@@ -598,7 +974,7 @@ func _append_path_point(path: Array[Vector2], p: Vector2) -> void:
 		path.append(p)
 
 
-func _animate_move(unit: Dictionary, path: Array[Vector2]) -> void:
+func _animate_move(unit: Dictionary, path: Array[Vector2], pushes: Array[Dictionary] = []) -> void:
 	if path.size() < 2:
 		return
 	var lens: Array[float] = []
@@ -610,14 +986,48 @@ func _animate_move(unit: Dictionary, path: Array[Vector2]) -> void:
 	if total <= 0.01:
 		return
 	var duration := clampf(total / float(Cfg.MOVE_SPEED), 0.10, 0.58)
+	_active_move_pushes = pushes
+	_active_move_next_push = 0
 	if unit.team == "enemy":
 		_set_unit_anim_state(unit, "bounce")
+	_apply_due_push_events(0.0)
 	var tw := create_tween()
 	tw.tween_method(func(t: float) -> void: _set_move_progress(unit, path, lens, total, t), 0.0, 1.0, duration)
 	await tw.finished
 	_set_unit_pos(unit, path[path.size() - 1])
+	_apply_due_push_events(total + 1.0)
+	_active_move_pushes = []
+	_active_move_next_push = 0
 	if unit.team == "enemy":
 		_set_unit_anim_state(unit, "idle")
+	# Every completed movement refreshes guard weights and the optimal assignment.
+	_recompute_guard_assignments()
+
+
+func _apply_due_push_events(covered: float) -> void:
+	while _active_move_next_push < _active_move_pushes.size():
+		var event: Dictionary = _active_move_pushes[_active_move_next_push]
+		if float(event.at_distance) > covered + 0.75:
+			break
+		_apply_push_event(event)
+		_active_move_next_push += 1
+
+
+func _apply_push_event(event: Dictionary) -> void:
+	var target: Dictionary = event.unit
+	if target.is_empty() or not target.alive:
+		return
+	var old_pos: Vector2 = target.pos
+	var new_pos: Vector2 = event.new_pos
+	_set_unit_pos(target, new_pos)
+	# Logical position updates immediately; draw a short slide towards it.
+	var target_id: String = str(target.id)
+	var slide: Vector2 = old_pos - new_pos
+	_visual_offsets[target_id] = slide
+	var tw := create_tween()
+	tw.tween_method(func(t: float) -> void: _visual_offsets[target_id] = slide * (1.0 - t), 0.0, 1.0, 0.14)
+	tw.tween_callback(func() -> void: _visual_offsets[target_id] = Vector2.ZERO)
+	_log("%s 撞开了 %s。" % [str(event.by_name), target.name], Cfg.COLOR_BLUE)
 
 
 func _set_move_progress(unit: Dictionary, path: Array[Vector2], lens: Array[float], total: float, t: float) -> void:
@@ -636,6 +1046,7 @@ func _set_move_progress(unit: Dictionary, path: Array[Vector2], lens: Array[floa
 					greta_visual.direction = dir
 				elif unit.id == "katherine":
 					katherine_visual.direction = dir
+			_apply_due_push_events(wanted)
 			return
 		passed += seg_len
 
@@ -823,6 +1234,7 @@ func _apply_damage(target: Dictionary, amount: float, source: Dictionary, skill_
 		target.buff_turns = 0
 		if target.team == "enemy":
 			_set_unit_anim_state(target, "death")
+		_recompute_guard_assignments()
 		_log("%s 倒下了！" % target.name, Cfg.COLOR_GOLD)
 		DamageText.pop_ex(self, feet, "倒下", Cfg.COLOR_MUTED, 22, Vector2(0.0, -34.0))
 	if check_end:
@@ -909,6 +1321,7 @@ func _drag_unit_to(unit_id: String, point: Vector2) -> void:
 			if other.pos.distance_to(target) < float(Cfg.DEPLOY_MIN_DISTANCE):
 				return
 	_set_unit_pos(unit, target)
+	_recompute_guard_assignments()
 
 
 func _end_drag() -> void:
@@ -930,6 +1343,7 @@ func _start_battle() -> void:
 	hovered_id = ""
 	for u in units:
 		u.gauge = 0.0
+	_recompute_guard_assignments()
 	order_queue = _simulate_order(int(Cfg.ORDER_PREVIEW))
 	_order_anim_active = false
 	start_button.hide()
@@ -1074,11 +1488,13 @@ func _draw_shadow(pos: Vector2) -> void:
 
 func _draw_all_units() -> void:
 	var g := _get_unit("greta")
-	_draw_shadow(g.pos)
-	greta_visual.draw_on(g.pos, false, not g.alive)
+	var g_draw: Vector2 = g.pos + _offset_for("greta")
+	_draw_shadow(g_draw)
+	greta_visual.draw_on(g_draw, false, not g.alive)
 	var k := _get_unit("katherine")
-	_draw_shadow(k.pos)
-	katherine_visual.draw_on(k.pos, false, not k.alive)
+	var k_draw: Vector2 = k.pos + _offset_for("katherine")
+	_draw_shadow(k_draw)
+	katherine_visual.draw_on(k_draw, false, not k.alive)
 	for e in units:
 		if e.team != "enemy":
 			continue

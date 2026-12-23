@@ -197,6 +197,103 @@ func run() -> void:
 	var no_aim: Dictionary = b._best_aoe_aim(g, "cat")
 	_check(no_aim.is_empty(), "cat finds no eligible landing point when all enemies are out of range, so the turn passes")
 
+	# --- Weighted collision movement: push or bounce -------------------------
+	b = await _load_arena()
+	k = b._get_unit("katherine"); g = b._get_unit("greta")
+	sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	_check(is_equal_approx(float(k.mass), 5.0) and is_equal_approx(float(sa.mass), 3.0) and is_equal_approx(float(g.mass), 2.0), "masses are Katherine 5, slimes 3, Greta 2")
+	k.pos = Vector2(300.0, 300.0)
+	sa.pos = Vector2(400.0, 290.0)
+	sb.pos = Vector2(880.0, 180.0); sc.pos = Vector2(880.0, 300.0); sd.pos = Vector2(880.0, 400.0)
+	g.pos = Vector2(250.0, 400.0)
+	var gc_push: Dictionary = b._simulate_collision_move(k, Vector2.RIGHT, 225.0)
+	var gc_push_events: Array = gc_push.pushes
+	_check(gc_push_events.size() == 1 and str(gc_push_events[0].unit_id) == "slime_a", "Katherine moving right collides with slime A exactly once")
+	if gc_push_events.size() == 1:
+		var gc_ev: Dictionary = gc_push_events[0]
+		_check(is_equal_approx(gc_ev.delta.length(), 52.0) and is_equal_approx(gc_ev.new_pos.x, 400.0) and is_equal_approx(gc_ev.new_pos.y, 238.0), "the lighter slime above the path is pushed further upward by one 52px body width")
+		_check(float(gc_ev.at_distance) > 40.0 and float(gc_ev.at_distance) < 55.0, "the push is scheduled at the collision distance along the path")
+	var gc_path_end: Vector2 = gc_push.path[gc_push.path.size() - 1]
+	_check(gc_path_end.distance_to(Vector2(525.0, 300.0)) < 0.1, "the heavier Katherine still finishes at her intended destination")
+
+	sa.pos = Vector2(400.0, 300.0)
+	var gc_center: Dictionary = b._simulate_collision_move(k, Vector2.RIGHT, 100.0)
+	var gc_center_events: Array = gc_center.pushes
+	_check(gc_center_events.size() == 1 and absf(float(gc_center_events[0].delta.x)) < 0.01 and absf(absf(float(gc_center_events[0].delta.y)) - 52.0) < 0.01, "a slime dead-centre on the path is pushed left or right by one body width")
+
+	k.pos = Vector2(800.0, 200.0)
+	g.pos = Vector2(400.0, 300.0)
+	sa.pos = Vector2(300.0, 300.0)
+	var gc_slime_push: Dictionary = b._simulate_collision_move(sa, Vector2.RIGHT, 150.0)
+	var gc_slime_events: Array = gc_slime_push.pushes
+	_check(gc_slime_events.size() == 1 and str(gc_slime_events[0].unit_id) == "greta" and is_equal_approx(float(gc_slime_events[0].new_pos.x), 400.0) and absf(absf(float(gc_slime_events[0].delta.y)) - 52.0) < 0.01, "a mass-3 slime pushes the lighter mass-2 Greta sideways by one body width")
+
+	k.pos = Vector2(400.0, 300.0)
+	g.pos = Vector2(800.0, 200.0)
+	sa.pos = Vector2(300.0, 300.0)
+	var gc_bounce: Dictionary = b._simulate_collision_move(sa, Vector2.RIGHT, 150.0)
+	_check(gc_bounce.pushes.is_empty() and gc_bounce.path.size() >= 3 and absf(float(gc_bounce.path[gc_bounce.path.size() - 1].x) - 246.0) < 0.1, "a mass-3 slime cannot push mass-5 Katherine and bounces back like off a wall")
+
+	k.pos = Vector2(300.0, 300.0)
+	g.pos = Vector2(380.0, 300.0)
+	sa.pos = Vector2(880.0, 180.0); sb.pos = Vector2(880.0, 240.0); sc.pos = Vector2(880.0, 300.0); sd.pos = Vector2(880.0, 360.0)
+	var gc_teammate: Dictionary = b._simulate_collision_move(k, Vector2.RIGHT, 150.0)
+	_check(gc_teammate.pushes.is_empty() and gc_teammate.path[gc_teammate.path.size() - 1].distance_to(Vector2(450.0, 300.0)) < 0.1, "same-team Katherine passes through Greta without collision")
+
+	# --- Guard ring weights, 120px target, and optimal assignment ---------
+	b = await _load_arena()
+	k = b._get_unit("katherine"); g = b._get_unit("greta")
+	sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	g.pos = Vector2(450.0, 300.0); k.pos = Vector2(300.0, 300.0); sa.pos = Vector2(700.0, 300.0)
+	sb.alive = false; sc.alive = false; sd.alive = false
+	b._recompute_guard_assignments()
+	var gc_guard: Dictionary = b.guard_assignments.get("katherine", {})
+	_check(not gc_guard.is_empty() and gc_guard.point.is_equal_approx(Vector2(570.0, 300.0)), "one enemy directly right assigns Katherine to the rightmost point on the 120px guard ring")
+	sa.pos = Vector2(450.0, 160.0)
+	b._recompute_guard_assignments()
+	var gc_guard2: Dictionary = b.guard_assignments.get("katherine", {})
+	_check(not gc_guard2.is_empty() and gc_guard2.point.is_equal_approx(Vector2(450.0, 180.0)), "after the enemy moves above Greta, recomputing shifts the guard point to the top of the ring")
+
+	var gc_cost: Array = [[4.0, 1.0, 3.0], [2.0, 0.0, 5.0], [3.0, 2.0, 2.0]]
+	var gc_match: Array[int] = b._hungarian_min_cost(gc_cost)
+	_check(gc_match.size() == 3 and gc_match[0] == 1 and gc_match[1] == 0 and gc_match[2] == 2, "Hungarian algorithm returns the minimum-cost 3x3 matching")
+	var gc_protectors: Array[Dictionary] = [{"id": "p1", "pos": Vector2(0, 50)}, {"id": "p2", "pos": Vector2(100, 0)}, {"id": "p3", "pos": Vector2(0, 0)}]
+	var gc_points: Array[Vector2] = [Vector2(0, 0), Vector2(100, 0), Vector2(0, 50)]
+	var gc_assign: Dictionary = b._assign_guard_points(gc_protectors, gc_points)
+	_check(gc_assign["p1"] == Vector2(0, 50) and gc_assign["p2"] == Vector2(100, 0) and gc_assign["p3"] == Vector2(0, 0), "three protectors are assigned to the points with minimum total travel distance")
+	var gc_prot3: Array[Dictionary] = [{"id": "p1", "pos": Vector2(0, 100)}, {"id": "p2", "pos": Vector2(100, 0)}, {"id": "p3", "pos": Vector2(0, 0)}]
+	var gc_points2: Array[Vector2] = [Vector2(0, 0), Vector2(100, 0)]
+	var gc_assign2: Dictionary = b._assign_guard_points(gc_prot3, gc_points2)
+	_check(gc_assign2.size() == 2 and gc_assign2["p3"] == Vector2(0, 0) and gc_assign2["p2"] == Vector2(100, 0) and not gc_assign2.has("p1"), "with more protectors than points, only the closest protectors get the two slots")
+
+	# --- Guardian movement uses the guard point plus ±30° randomness -------
+	b.set_battle_seed(777)
+	var gc_angles: Array[float] = []
+	for i in range(60):
+		var gc_dir: Vector2 = b._guard_direction({"pos": Vector2(400.0, 300.0)}, Vector2(500.0, 300.0))
+		gc_angles.append(rad_to_deg(gc_dir.angle()))
+	var gc_angles_ok := true
+	var gc_min_angle := 999.0
+	var gc_max_angle := -999.0
+	for angle in gc_angles:
+		if angle < -30.01 or angle > 30.01: gc_angles_ok = false
+		gc_min_angle = minf(gc_min_angle, angle); gc_max_angle = maxf(gc_max_angle, angle)
+	_check(gc_angles_ok and gc_max_angle - gc_min_angle > 5.0, "guard movement direction keeps a random ±30° spread around the guard point")
+
+	b = await _load_arena()
+	k = b._get_unit("katherine"); g = b._get_unit("greta"); sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	g.pos = Vector2(450.0, 300.0); k.pos = Vector2(350.0, 300.0); sa.pos = Vector2(520.0, 300.0)
+	sb.alive = false; sc.alive = false; sd.alive = false
+	b._set_unit_pos(g, g.pos); b._set_unit_pos(k, k.pos)
+	b._recompute_guard_assignments()
+	var gc_guard_before: Vector2 = b.guard_assignments.get("katherine", {}).point
+	_check(gc_guard_before.is_equal_approx(Vector2(570.0, 300.0)), "the guardian integration setup assigns the rightmost guard point")
+	var gc_start: Vector2 = k.pos
+	b.mode = "battle"; b.actor = "katherine"; b.resolution = true
+	await b._run_turn("katherine")
+	var gc_delta_k: Vector2 = k.pos - gc_start
+	_check(absf(gc_delta_k.length() - 220.0) < 1.0 and absf(rad_to_deg(gc_delta_k.angle())) <= 30.5, "Katherine moves 220 toward her guard point and only uses the ±30° directional deviation")
+
 	# --- Precomputed action order -----------------------------------------
 	b = await _load_arena()
 	var first_order: Array[String] = _copy_order(b.order_queue)
