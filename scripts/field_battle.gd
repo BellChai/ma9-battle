@@ -11,6 +11,7 @@ const Visual = preload("res://scripts/katherine_visual.gd")
 const SlimeVisual = preload("res://scripts/slime_visual.gd")
 const DamageText = preload("res://scripts/damage_number.gd")
 const GRETA_TEXTURE = preload("res://assets/characters/greta.png")
+const JUDITH_TEXTURE = preload("res://assets/characters/judith.png")
 const CAT_SHEET = preload("res://assets/effects/cat_sheet.png")
 const DRAGON_SHEET = preload("res://assets/effects/dragon_sheet.png")
 
@@ -42,8 +43,10 @@ var _active_move_next_push := 0
 
 var katherine_visual: Node
 var greta_visual: Node
+var judith_visual: Node
 var k_body: Node2D
 var g_body: Node2D
+var j_body: Node2D
 
 var banner_text := ""
 var battle_log: Array[Dictionary] = []
@@ -65,6 +68,8 @@ var _dragon_phase := ""
 var _dragon_clock := 0.0
 var _dragon_origin := Vector2.ZERO
 var _dragon_dir := Vector2.RIGHT
+var _light_fx: Array[Dictionary] = []
+var _heal_fx: Array[Dictionary] = []
 
 # UI
 var ui_layer: CanvasLayer
@@ -89,7 +94,7 @@ func _ready() -> void:
 	order_queue = _simulate_order(int(Cfg.ORDER_PREVIEW))
 	_setup_visuals()
 	_build_ui()
-	banner_text = "布阵阶段 · 拖动凯瑟琳和格蕾塔，然后点击「开战」"
+	banner_text = "布阵阶段 · 拖动凯瑟琳、格蕾塔和朱迪斯，然后点击「开战」"
 	queue_redraw()
 
 
@@ -105,6 +110,7 @@ func _setup_units() -> void:
 	units = [
 		_make_unit("katherine", "凯瑟琳", "party", Cfg.KATHERINE_START, Cfg.KATHERINE_MAX_HP, Cfg.KATHERINE_MAX_SHIELD),
 		_make_unit("greta", "格蕾塔", "party", Cfg.GRETA_START, Cfg.GRETA_MAX_HP, 0.0),
+		_make_unit("judith", "朱迪斯", "party", Cfg.JUDITH_START, Cfg.JUDITH_MAX_HP, 0.0),
 		_make_unit("slime_a", "史莱姆A", "enemy", Cfg.SLIME_A_START, Cfg.SLIME_MAX_HP, 0.0),
 		_make_unit("slime_b", "史莱姆B", "enemy", Cfg.SLIME_B_START, Cfg.SLIME_MAX_HP, 0.0),
 		_make_unit("slime_c", "史莱姆C", "enemy", Cfg.SLIME_C_START, Cfg.SLIME_MAX_HP, 0.0),
@@ -148,6 +154,9 @@ func _setup_visuals() -> void:
 	g_body = Node2D.new()
 	g_body.position = _get_unit("greta").pos
 	add_child(g_body)
+	j_body = Node2D.new()
+	j_body.position = _get_unit("judith").pos
+	add_child(j_body)
 	katherine_visual = Visual.new()
 	katherine_visual.setup(k_body, self)
 	katherine_visual.direction = Vector2.RIGHT
@@ -157,6 +166,11 @@ func _setup_visuals() -> void:
 	greta_visual.setup(g_body, self)
 	greta_visual.direction = Vector2.RIGHT
 	add_child(greta_visual)
+	judith_visual = Visual.new()
+	judith_visual.sheet = JUDITH_TEXTURE
+	judith_visual.setup(j_body, self)
+	judith_visual.direction = Vector2.RIGHT
+	add_child(judith_visual)
 
 
 func _set_unit_pos(unit: Dictionary, new_pos: Vector2) -> void:
@@ -165,6 +179,8 @@ func _set_unit_pos(unit: Dictionary, new_pos: Vector2) -> void:
 		k_body.position = new_pos
 	elif unit.id == "greta":
 		g_body.position = new_pos
+	elif unit.id == "judith":
+		j_body.position = new_pos
 
 
 func _offset_for(id: String) -> Vector2:
@@ -305,6 +321,13 @@ func _roll_plan(unit: Dictionary) -> Dictionary:
 		elif r < float(Cfg.KATHERINE_EXTRA_WEIGHTS.shield) + float(Cfg.KATHERINE_EXTRA_WEIGHTS.buff):
 			extra = "buff"
 		return {"skill": "stab", "extra": extra}
+	if unit.id == "judith":
+		var rj := rng.randf()
+		if rj < float(Cfg.JUDITH_WEIGHTS.holy_sword):
+			return {"skill": "holy_sword", "extra": "none"}
+		if rj < float(Cfg.JUDITH_WEIGHTS.holy_sword) + float(Cfg.JUDITH_WEIGHTS.light):
+			return {"skill": "light", "extra": "none"}
+		return {"skill": "heal", "extra": "none"}
 	if unit.id == "greta":
 		var r2 := rng.randf()
 		var skill_key := "poke"
@@ -385,11 +408,10 @@ func _make_aoe_grid() -> Array[Vector2]:
 
 func _aoe_candidate_positions(unit: Dictionary, skill_key: String) -> Array[Vector2]:
 	var candidates: Array[Vector2] = []
-	var limit := INF
-	if skill_key == "cat":
-		limit = float(Cfg.SKILLS.cat.range)
+	# Every AoE skill uses its own range. Dragon's huge range includes the whole arena.
+	var limit := float(Cfg.SKILLS[skill_key].range)
 	# Candidate landing/aim points: grid points inside the skill range, plus
-	# positions of living enemies inside the range. Dragon has no range limit.
+	# positions of living enemies inside the range.
 	for point in _make_aoe_grid():
 		if point.distance_to(unit.pos) <= limit + 0.001:
 			candidates.append(point)
@@ -403,7 +425,10 @@ func _aoe_candidate_positions(unit: Dictionary, skill_key: String) -> Array[Vect
 
 func _aoe_victims_for_point(unit: Dictionary, skill_key: String, point: Vector2) -> Array[Dictionary]:
 	if skill_key == "cat":
-		return _cat_victims(point, float(Cfg.SKILLS.cat.radius))
+		return _circle_victims(point, float(Cfg.SKILLS.cat.radius))
+	if skill_key == "light":
+		# Holy light only damages enemies; the guardian's allies are never hit.
+		return _light_victims(point, float(Cfg.SKILLS.light.radius), unit)
 	if skill_key == "dragon":
 		var direction: Vector2 = point - unit.pos
 		if direction.length() < 0.001:
@@ -879,10 +904,14 @@ func _run_turn(unit_id: String) -> void:
 
 	var cast_target: Dictionary = {}
 	var cast_possible := false
-	var is_aoe_attack: bool = unit.id == "greta" and skill_key in ["cat", "dragon"]
-	if is_aoe_attack:
-		# Greta's AoE attacks choose a new aim point from the post-move position
-		# by maximizing net damage, rather than simply aiming at the nearest enemy.
+	var is_heal_skill: bool = str(skill.kind) == "heal"
+	var is_aoe_attack: bool = str(skill.kind) in ["cat", "dragon", "light"]
+	if is_heal_skill:
+		cast_target = unit
+		cast_possible = true
+	elif is_aoe_attack:
+		# AoE attacks choose a new aim point from the post-move position by
+		# maximizing net damage, rather than simply aiming at the nearest enemy.
 		var aim: Dictionary = _best_aoe_aim(unit, skill_key)
 		if not aim.is_empty():
 			cast_target = {"pos": aim.point, "id": "aim", "name": "落点"}
@@ -1046,6 +1075,8 @@ func _set_move_progress(unit: Dictionary, path: Array[Vector2], lens: Array[floa
 					greta_visual.direction = dir
 				elif unit.id == "katherine":
 					katherine_visual.direction = dir
+				elif unit.id == "judith":
+					judith_visual.direction = dir
 			_apply_due_push_events(wanted)
 			return
 		passed += seg_len
@@ -1066,6 +1097,10 @@ func _cast_skill(unit: Dictionary, target: Dictionary, skill_key: String) -> voi
 			await _cast_cat(unit, target, skill)
 		"dragon":
 			await _cast_dragon(unit, target, skill)
+		"light":
+			await _cast_light(unit, target, skill)
+		"heal":
+			await _cast_heal(unit, skill)
 		_:
 			await _cast_single(unit, target, skill_key, skill)
 
@@ -1077,7 +1112,11 @@ func _cast_single(unit: Dictionary, target: Dictionary, skill_key: String, skill
 	var dir: Vector2 = (target.pos - unit.pos).normalized()
 	if dir == Vector2.ZERO:
 		dir = Vector2.RIGHT
-	if unit.id == "katherine":
+	if unit.id == "judith":
+		judith_visual.direction = dir
+		judith_visual.play_sword(dir, 0.32)
+		_add_thrust(unit.pos + dir * 28.0, target.pos, Color("fff3a8"), 7.0, 0.28)
+	elif unit.id == "katherine":
 		katherine_visual.direction = dir
 		katherine_visual.play_sword(dir, 0.32)
 		_add_thrust(unit.pos + dir * 28.0, target.pos, Color("ffe6a1"), 6.0, 0.25)
@@ -1089,6 +1128,47 @@ func _cast_single(unit: Dictionary, target: Dictionary, skill_key: String, skill
 	_apply_attack_damage(unit, target, float(skill.damage), str(skill.name))
 	await _wait(0.27)
 
+
+func _cast_light(unit: Dictionary, target: Dictionary, skill: Dictionary) -> void:
+	var center: Vector2 = target.pos
+	var dir: Vector2 = center - unit.pos
+	if dir.length() < 0.001:
+		dir = Vector2.RIGHT
+	else:
+		dir = dir.normalized()
+	if unit.id == "judith":
+		judith_visual.direction = dir
+		judith_visual.play_sword(dir, 0.34)
+	_add_thrust(unit.pos + dir * 24.0, center, Color("fff2a0"), 6.0, 0.30)
+	_light_fx.append({"center": center, "radius": float(skill.radius), "age": 0.0, "duration": 0.52})
+	_log("%s 吟唱光魔法，圣光落在敌群中。" % unit.name, Cfg.COLOR_GOLD)
+	await _wait(0.20)
+	var victims := _light_victims(center, float(skill.radius), unit)
+	for victim in victims:
+		_apply_attack_damage(unit, victim, float(skill.damage), str(skill.name), false)
+	_check_battle_end()
+	await _wait(0.32)
+
+
+func _cast_heal(unit: Dictionary, skill: Dictionary) -> void:
+	var amount := float(skill.heal)
+	var healed_any := false
+	for other in units:
+		if not other.alive or other.team != unit.team:
+			continue
+		var before: float = float(other.hp)
+		var after: float = minf(float(other.max_hp), before + amount)
+		if after > before:
+			other.hp = after
+			var gained := int(round(after - before))
+			healed_any = true
+			DamageText.pop_ex(self, other.pos + _offset_for(other.id), "+%d" % gained, Cfg.COLOR_GREEN, 26, Vector2(0.0, 12.0))
+			_log("%s 恢复 %d 点生命。" % [other.name, gained], Cfg.COLOR_GREEN)
+		_heal_fx.append({"unit_id": other.id, "age": 0.0, "duration": 0.62})
+	if not healed_any:
+		_log("全员已是满血，治疗没有产生恢复。", Cfg.COLOR_MUTED)
+	_set_banner("%s的回合 · 【%s】" % [unit.name, str(skill.name)])
+	await _wait(0.62)
 
 func _cast_bounce(unit: Dictionary, target: Dictionary, skill: Dictionary) -> void:
 	_set_unit_anim_state(unit, "bounce")
@@ -1108,12 +1188,25 @@ func _cast_bounce(unit: Dictionary, target: Dictionary, skill: Dictionary) -> vo
 	_set_unit_anim_state(unit, "idle")
 
 
-func _cat_victims(center: Vector2, radius: float) -> Array[Dictionary]:
+func _circle_victims(center: Vector2, radius: float) -> Array[Dictionary]:
 	var result: Array[Dictionary] = []
 	for u in units:
 		if u.alive and u.pos.distance_to(center) <= radius + 0.01:
 			result.append(u)
 	return result
+
+
+func _light_victims(center: Vector2, radius: float, caster: Dictionary) -> Array[Dictionary]:
+	var result: Array[Dictionary] = []
+	for u in _circle_victims(center, radius):
+		if u.team != caster.team:
+			result.append(u)
+	return result
+
+
+func _cat_victims(center: Vector2, radius: float) -> Array[Dictionary]:
+	# Backwards-compatible alias used by early tests and existing cat code.
+	return _circle_victims(center, radius)
 
 
 func _cast_cat(unit: Dictionary, target: Dictionary, skill: Dictionary) -> void:
@@ -1422,6 +1515,14 @@ func _process(delta: float) -> void:
 		_cat_clock += delta
 	if _dragon_active:
 		_dragon_clock += delta
+	for i in range(_light_fx.size() - 1, -1, -1):
+		_light_fx[i].age = float(_light_fx[i].age) + delta
+		if float(_light_fx[i].age) >= float(_light_fx[i].duration):
+			_light_fx.remove_at(i)
+	for i in range(_heal_fx.size() - 1, -1, -1):
+		_heal_fx[i].age = float(_heal_fx[i].age) + delta
+		if float(_heal_fx[i].age) >= float(_heal_fx[i].duration):
+			_heal_fx.remove_at(i)
 	if dragging_id != "" and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		_end_drag()
 	queue_redraw()
@@ -1495,6 +1596,10 @@ func _draw_all_units() -> void:
 	var k_draw: Vector2 = k.pos + _offset_for("katherine")
 	_draw_shadow(k_draw)
 	katherine_visual.draw_on(k_draw, false, not k.alive)
+	var j := _get_unit("judith")
+	var j_draw: Vector2 = j.pos + _offset_for("judith")
+	_draw_shadow(j_draw)
+	judith_visual.draw_on(j_draw, false, not j.alive)
 	for e in units:
 		if e.team != "enemy":
 			continue
@@ -1520,6 +1625,8 @@ func _draw_foreground_effects() -> void:
 			draw_arc(u.pos + _offset_for(u.id), 40.0 + (1.0 - a) * 8.0, 0.0, TAU, 36, Color(1.0, 0.86, 0.70, 0.55 * a), 3.0, true)
 	_draw_thrusts()
 	_draw_support_fx()
+	_draw_light_fx()
+	_draw_heal_fx()
 	_draw_cat()
 	_draw_dragon()
 
@@ -1555,6 +1662,39 @@ func _draw_support_fx() -> void:
 			var star_pos: Vector2 = u.pos + Vector2(cos(star_angle), sin(star_angle)) * (44.0 + 10.0 * t)
 			draw_circle(star_pos, 3.0, Color(1.0, 0.90, 0.60, alpha))
 
+
+func _draw_light_fx() -> void:
+	for fx in _light_fx:
+		var t := clampf(float(fx.age) / float(fx.duration), 0.0, 1.0)
+		var alpha := 1.0 - t
+		var center: Vector2 = fx.center
+		var max_radius: float = float(fx.radius)
+		var ring_radius := max_radius * (0.55 + 0.45 * minf(t * 2.5, 1.0))
+		draw_circle(center, ring_radius, Color(1.0, 0.94, 0.62, 0.08 * alpha))
+		draw_arc(center, ring_radius, 0.0, TAU, 64, Color(1.0, 0.93, 0.62, 0.8 * alpha), 3.0, true)
+		draw_arc(center, ring_radius * 0.62, 0.0, TAU, 48, Color(1.0, 1.0, 0.86, 0.5 * alpha), 1.5, true)
+		for i in range(10):
+			var a := TAU * float(i) / 10.0 + t * 0.8
+			var inner := center + Vector2(cos(a), sin(a)) * ring_radius * 0.28
+			var outer := center + Vector2(cos(a), sin(a)) * ring_radius * 0.95
+			draw_line(inner, outer, Color(1.0, 0.95, 0.68, 0.6 * alpha), 2.5, true)
+
+
+func _draw_heal_fx() -> void:
+	for fx in _heal_fx:
+		var unit := _get_unit(str(fx.unit_id))
+		if unit.is_empty() or not unit.alive:
+			continue
+		var t := clampf(float(fx.age) / float(fx.duration), 0.0, 1.0)
+		var alpha := 1.0 - t
+		var center: Vector2 = unit.pos + _offset_for(str(unit.id))
+		draw_arc(center, 34.0 + 18.0 * t, 0.0, TAU, 40, Color(0.56, 0.95, 0.68, 0.65 * alpha), 2.5, true)
+		for i in range(3):
+			var yy := -12.0 - t * 42.0 - float(i) * 10.0
+			var xoff := (-1.0 + float(i)) * 12.0
+			var spark := center + Vector2(xoff, yy)
+			draw_line(spark + Vector2(-5.0, 0.0), spark + Vector2(5.0, 0.0), Color(0.66, 1.0, 0.74, 0.85 * alpha), 2.5, true)
+			draw_line(spark + Vector2(0.0, -5.0), spark + Vector2(0.0, 5.0), Color(0.66, 1.0, 0.74, 0.85 * alpha), 2.5, true)
 
 func _draw_cat() -> void:
 	if not _cat_active:
@@ -1694,6 +1834,8 @@ func _order_unit_color(unit_id: String) -> Color:
 		return Cfg.COLOR_GOLD
 	if unit_id == "greta":
 		return Color("b39be1")
+	if unit_id == "judith":
+		return Color("8fd8c0")
 	return Color("cf8f8b")
 
 
@@ -1760,10 +1902,10 @@ func _draw_top_banner(font: Font) -> void:
 func _draw_bottom_hud(font: Font) -> void:
 	draw_line(Vector2(24.0, 450.0), Vector2(936.0, 450.0), Color(1.0, 1.0, 1.0, 0.07), 1.0)
 	if mode == "deploy":
-		draw_string(font, Vector2(32.0, 484.0), "拖动角色调整站位。只能放在左侧布阵区，两人之间至少保持一点距离。", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Cfg.COLOR_CREAM)
+		draw_string(font, Vector2(32.0, 484.0), "拖动角色调整站位。只能放在左侧布阵区，角色之间至少保持一点距离。", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Cfg.COLOR_CREAM)
 		draw_string(font, Vector2(32.0, 516.0), "点击「开战」后，角色会按各自的技能权重自动行动；你只需观战，可暂停或加速。", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Cfg.COLOR_MUTED)
 		draw_string(font, Vector2(32.0, 548.0), "左侧行动序列按敏捷提前算好接下来 %d 步；轮到谁就直接行动，不用再等读条。" % int(Cfg.ORDER_PREVIEW), HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
-		draw_string(font, Vector2(32.0, 580.0), "能打到敌人时也有 80% 概率先随机移动；撞墙会反弹。数值只是首版调参。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
+		draw_string(font, Vector2(32.0, 580.0), "凯瑟琳和朱迪斯会前往格蕾塔身边的护卫点；异阵营碰撞按重量撞开或反弹。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
 	else:
 		for i in range(battle_log.size()):
 			var entry: Dictionary = battle_log[i]
@@ -1868,7 +2010,7 @@ func _reveal_result() -> void:
 	if won:
 		result_info.text = "四只史莱姆都被击败了！\n共行动 %d 次 · 龙射线 %d 次" % [action_count, greta_dragon_count]
 	else:
-		result_info.text = "凯瑟琳和格蕾塔都倒下了……\n共行动 %d 次 · 龙射线 %d 次" % [action_count, greta_dragon_count]
+		result_info.text = "凯瑟琳、格蕾塔和朱迪斯都倒下了……\n共行动 %d 次 · 龙射线 %d 次" % [action_count, greta_dragon_count]
 	result_backdrop.show()
 	result_panel.show()
 	start_button.hide()

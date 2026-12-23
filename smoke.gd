@@ -35,9 +35,10 @@ func run() -> void:
 	var b: Node = await _load_arena()
 	var order_n := int(Cfg.ORDER_PREVIEW)
 	_check(b.mode == "deploy", "starts in deployment mode")
-	_check(b.units.size() == 6, "Katherine, Greta and four slimes exist")
+	_check(b.units.size() == 7, "Katherine, Judith, Greta and four slimes exist")
 	var k: Dictionary = b._get_unit("katherine")
 	var g: Dictionary = b._get_unit("greta")
+	var jud: Dictionary = b._get_unit("judith")
 	var sa: Dictionary = b._get_unit("slime_a")
 	var sb: Dictionary = b._get_unit("slime_b")
 	var sc: Dictionary = b._get_unit("slime_c")
@@ -50,10 +51,12 @@ func run() -> void:
 	_check(slimes_ok, "four separate slime enemies exist, each now halved to 90 HP")
 	_check(is_equal_approx(float(k.max_shield), 35.0), "Katherine shield cap is half of 70 HP")
 	_check(is_equal_approx(float(k.shield), 0.0), "Katherine starts with no shield until she rolls the extra action")
-	_check(is_equal_approx(float(k.agi), 32.0) and is_equal_approx(float(g.agi), 20.0) and is_equal_approx(float(sa.agi), 18.0) and is_equal_approx(float(sb.agi), 18.0) and is_equal_approx(float(sc.agi), 18.0) and is_equal_approx(float(sd.agi), 18.0), "original ma9 agility values are kept (32/20/18/18/18/18)")
+	_check(is_equal_approx(float(k.agi), 32.0) and is_equal_approx(float(jud.agi), 26.0) and is_equal_approx(float(g.agi), 20.0) and is_equal_approx(float(sa.agi), 18.0) and is_equal_approx(float(sb.agi), 18.0) and is_equal_approx(float(sc.agi), 18.0) and is_equal_approx(float(sd.agi), 18.0), "agility values are K 32 / Judith 26 / Greta 20 / slimes 18")
+	_check(is_equal_approx(float(jud.max_hp), 85.0) and is_equal_approx(float(jud.mass), 4.0), "Judith starts with 85 HP and mass 4")
 	_check(is_equal_approx(float(Cfg.KATHERINE_BUFF_DAMAGE), 1.5), "Katherine's buff now multiplies her own attack damage by 1.5 (+50%)")
 	_check(is_equal_approx(float(Cfg.GRETA_WEIGHTS.poke), 0.20) and is_equal_approx(float(Cfg.GRETA_WEIGHTS.cat), 0.50) and is_equal_approx(float(Cfg.GRETA_WEIGHTS.dragon), 0.30), "Greta weights are poke 20% / cat 50% / dragon 30%")
 	_check(is_equal_approx(float(Cfg.KATHERINE_EXTRA_WEIGHTS.shield), 0.40) and is_equal_approx(float(Cfg.KATHERINE_EXTRA_WEIGHTS.buff), 0.40) and is_equal_approx(float(Cfg.KATHERINE_EXTRA_WEIGHTS.none), 0.20), "Katherine extra weights are shield 40% / buff 40% / none 20%")
+	_check(is_equal_approx(float(Cfg.JUDITH_WEIGHTS.holy_sword), 0.30) and is_equal_approx(float(Cfg.JUDITH_WEIGHTS.light), 0.40) and is_equal_approx(float(Cfg.JUDITH_WEIGHTS.heal), 0.30), "Judith weights are holy sword 30% / light 40% / heal 30%")
 	_check(is_equal_approx(float(Cfg.MOVE_CHANCE_IN_RANGE), 0.80), "in-range move roll is now 80%")
 	_check(is_equal_approx(float(Cfg.MOVE_BASE), 225.0) and is_equal_approx(float(Cfg.MOVE_BUFFED), 240.0), "base movement is +50% (150 -> 225), buffed range follows as 160 -> 240")
 	_check(is_equal_approx(float(Cfg.SKILLS.cat.radius), 110.0 * 2.0 / 3.0), "cat AoE radius is two thirds of the previous 110")
@@ -85,6 +88,15 @@ func run() -> void:
 	_check(k_bad_skill == 0, "Katherine always follows the extra action with sword stab")
 	_check(absf(g_counts.poke / 20000.0 - 0.20) < 0.012 and absf(g_counts.cat / 20000.0 - 0.50) < 0.015 and absf(g_counts.dragon / 20000.0 - 0.30) < 0.012, "Greta skill roll is 20/50/30 (got %s)" % str(g_counts))
 	_check(g_bad_extra == 0 and slime_ok, "Greta has no extra and all four slimes only roll bounce")
+	b.set_battle_seed(20260102)
+	var jud_counts := {"holy_sword": 0, "light": 0, "heal": 0}
+	var jud_bad_extra := 0
+	for i in range(20000):
+		var jp: Dictionary = b._roll_plan(jud)
+		jud_counts[jp.skill] += 1
+		if jp.extra != "none": jud_bad_extra += 1
+	_check(absf(jud_counts.holy_sword / 20000.0 - 0.30) < 0.012 and absf(jud_counts.light / 20000.0 - 0.40) < 0.015 and absf(jud_counts.heal / 20000.0 - 0.30) < 0.012, "Judith skill roll is 30/40/30 (got %s)" % str(jud_counts))
+	_check(jud_bad_extra == 0, "Judith has no extra action and always rolls one of her three skills")
 
 	# --- Reflection and pass-through movement -----------------------------
 	var xmax: float = Cfg.ARENA.end.x
@@ -149,7 +161,7 @@ func run() -> void:
 	sd.pos = Vector2(475.0, 320.0)
 	var cat_ids: Array[String] = []
 	for v in b._cat_victims(cat_center, float(Cfg.SKILLS.cat.radius)): cat_ids.append(v.id)
-	_check(cat_ids.has("katherine") and cat_ids.has("greta") and cat_ids.has("slime_a") and cat_ids.has("slime_b") and cat_ids.has("slime_c") and cat_ids.has("slime_d"), "cat area damage includes all four slimes and both party members when clustered at the smaller radius")
+	_check(cat_ids.has("katherine") and cat_ids.has("greta") and cat_ids.has("slime_a") and cat_ids.has("slime_b") and cat_ids.has("slime_c") and cat_ids.has("slime_d"), "cat area damage includes all four slimes and Katherine and Greta when clustered at the smaller radius")
 
 	# --- Post-move target reselection -------------------------------------
 	k.pos = Vector2(300.0, 320.0)
@@ -244,8 +256,10 @@ func run() -> void:
 	b = await _load_arena()
 	k = b._get_unit("katherine"); g = b._get_unit("greta")
 	sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	jud = b._get_unit("judith")
 	g.pos = Vector2(450.0, 300.0); k.pos = Vector2(300.0, 300.0); sa.pos = Vector2(700.0, 300.0)
 	sb.alive = false; sc.alive = false; sd.alive = false
+	jud.alive = false
 	b._recompute_guard_assignments()
 	var gc_guard: Dictionary = b.guard_assignments.get("katherine", {})
 	_check(not gc_guard.is_empty() and gc_guard.point.is_equal_approx(Vector2(570.0, 300.0)), "one enemy directly right assigns Katherine to the rightmost point on the 120px guard ring")
@@ -282,8 +296,10 @@ func run() -> void:
 
 	b = await _load_arena()
 	k = b._get_unit("katherine"); g = b._get_unit("greta"); sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	jud = b._get_unit("judith")
 	g.pos = Vector2(450.0, 300.0); k.pos = Vector2(350.0, 300.0); sa.pos = Vector2(520.0, 300.0)
 	sb.alive = false; sc.alive = false; sd.alive = false
+	jud.alive = false
 	b._set_unit_pos(g, g.pos); b._set_unit_pos(k, k.pos)
 	b._recompute_guard_assignments()
 	var gc_guard_before: Vector2 = b.guard_assignments.get("katherine", {}).point
@@ -294,8 +310,36 @@ func run() -> void:
 	var gc_delta_k: Vector2 = k.pos - gc_start
 	_check(absf(gc_delta_k.length() - 220.0) < 1.0 and absf(rad_to_deg(gc_delta_k.angle())) <= 30.5, "Katherine moves 220 toward her guard point and only uses the ±30° directional deviation")
 
-	# --- Precomputed action order -----------------------------------------
+	# --- Judith: second guardian, light magic aim, and party healing --------
 	b = await _load_arena()
+	k = b._get_unit("katherine"); g = b._get_unit("greta"); jud = b._get_unit("judith")
+	sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	g.pos = Vector2(450.0, 300.0); k.pos = Vector2(560.0, 300.0); jud.pos = Vector2(300.0, 300.0); sa.pos = Vector2(700.0, 300.0)
+	sb.alive = false; sc.alive = false; sd.alive = false
+	b._recompute_guard_assignments()
+	var jg_k: Dictionary = b.guard_assignments.get("katherine", {})
+	var jg_j: Dictionary = b.guard_assignments.get("judith", {})
+	_check(b.guard_assignments.size() == 2 and not jg_k.is_empty() and not jg_j.is_empty(), "both Katherine and Judith receive a guard slot when both are alive")
+	_check(jg_k.point.is_equal_approx(Vector2(570.0, 300.0)), "Katherine takes the highest-weight guard point closest to her")
+	_check(jg_j.point.distance_to(g.pos) > 119.9 and jg_j.point.distance_to(g.pos) < 120.1 and not jg_j.point.is_equal_approx(jg_k.point), "Judith gets a distinct second guard point on the 120px ring")
+
+	jud.pos = Vector2(450.0, 300.0); g.pos = Vector2(250.0, 400.0); k.pos = Vector2(250.0, 300.0)
+	sb.alive = true; sc.alive = true; sd.alive = true
+	sa.pos = Vector2(650.0, 300.0); sb.pos = Vector2(660.0, 320.0); sc.pos = Vector2(860.0, 200.0); sd.pos = Vector2(860.0, 400.0)
+	var jlight: Dictionary = b._best_aoe_aim(jud, "light")
+	_check(not jlight.is_empty() and int(jlight.enemy_hits) == 2 and int(jlight.ally_hits) == 0 and int(jlight.score) == 16 and jlight.point.distance_to(jud.pos) <= float(Cfg.SKILLS.light.range) + 0.01, "light magic aims within 300px and hits two clustered slimes for net 16 with no friendly fire")
+	k.pos = jud.pos + Vector2(20.0, 0.0)
+	var jlight_ids: Array[String] = []
+	for jv in b._aoe_victims_for_point(jud, "light", jud.pos): jlight_ids.append(jv.id)
+	_check(jlight_ids.is_empty(), "light magic never includes Judith or another ally inside its 80px radius")
+
+	b = await _load_arena()
+	jud = b._get_unit("judith"); k = b._get_unit("katherine"); g = b._get_unit("greta"); sa = b._get_unit("slime_a")
+	jud.hp = 80.0; k.hp = 50.0; g.hp = 160.0; sa.hp = 50.0
+	await b._cast_heal(jud, Cfg.SKILLS.heal)
+	_check(is_equal_approx(float(k.hp), 70.0) and is_equal_approx(float(g.hp), 170.0) and is_equal_approx(float(jud.hp), 85.0) and is_equal_approx(float(sa.hp), 50.0), "Judith's heal restores 20 HP to every living ally, caps at max HP, and never heals enemies")
+
+	# --- Precomputed action order -----------------------------------------	b = await _load_arena()
 	var first_order: Array[String] = _copy_order(b.order_queue)
 	_check(first_order.size() == order_n and first_order[0] == "katherine", "battle starts with a 15-step precomputed order whose first actor is Katherine")
 	b._advance_gauges_for_turn(first_order[0])
@@ -305,7 +349,7 @@ func run() -> void:
 		if after_advance[i - 1] != first_order[i]:
 			tail_ok = false
 	_check(tail_ok, "taking the first actor advances the hidden gauges consistently with the remaining preview")
-	_check(is_equal_approx(float(b._get_unit("katherine").gauge), 0.0) and is_equal_approx(float(b._get_unit("greta").gauge), 62.5) and is_equal_approx(float(b._get_unit("slime_a").gauge), 56.25) and is_equal_approx(float(b._get_unit("slime_b").gauge), 56.25) and is_equal_approx(float(b._get_unit("slime_c").gauge), 56.25) and is_equal_approx(float(b._get_unit("slime_d").gauge), 56.25), "hidden gauges still use the original agility math (32/20/18/18/18/18)")
+	_check(is_equal_approx(float(b._get_unit("katherine").gauge), 0.0) and is_equal_approx(float(b._get_unit("judith").gauge), 81.25) and is_equal_approx(float(b._get_unit("greta").gauge), 62.5) and is_equal_approx(float(b._get_unit("slime_a").gauge), 56.25) and is_equal_approx(float(b._get_unit("slime_b").gauge), 56.25) and is_equal_approx(float(b._get_unit("slime_c").gauge), 56.25) and is_equal_approx(float(b._get_unit("slime_d").gauge), 56.25), "hidden gauges use the agility math with Judith (32/26/20/18/18/18/18)")
 	b._update_order_after_turn()
 	_check(b._order_anim_active, "finishing a turn starts the order-shift animation")
 	var map_ok: bool = b._order_anim_old.size() == order_n and b._order_anim_new.size() == order_n
@@ -350,7 +394,7 @@ func run() -> void:
 	_check(k.pos.is_equal_approx(Cfg.DEPLOY_RECT.end), "dragging clamps to the deployment rectangle")
 	var g_before: Vector2 = g.pos
 	b._drag_unit_to("greta", k.pos)
-	_check(g.pos.is_equal_approx(g_before), "dragging cannot stack the two party members")
+	_check(g.pos.is_equal_approx(g_before), "dragging cannot stack other party members")
 	b._drag_unit_to("katherine", Cfg.KATHERINE_START)
 	_check(k.pos.is_equal_approx(Cfg.KATHERINE_START), "characters can be dragged back to valid positions")
 	var press := InputEventMouseButton.new()
@@ -374,7 +418,7 @@ func run() -> void:
 	b.set_battle_seed(20260101)
 	b.start_button.pressed.emit()
 	_check(b.mode == "battle", "start button switches to battle mode")
-	_check(b.greta_visual != null and b.katherine_visual != null, "visual controllers exist")
+	_check(b.greta_visual != null and b.katherine_visual != null and b.judith_visual != null, "visual controllers exist")
 	b.speed_button.pressed.emit()
 	_check(is_equal_approx(b.normal_speed, 2.0) and is_equal_approx(Engine.time_scale, 2.0), "speed button cycles to x2")
 	b.speed_button.pressed.emit()
@@ -391,7 +435,7 @@ func run() -> void:
 	Engine.time_scale = 1.0
 	var elapsed := (Time.get_ticks_msec() - wall_start) / 1000.0
 	_check(b.mode == "ended", "full seeded auto battle ends within 100s wall time (took %.1fs, actions=%d)" % [elapsed, b.action_count])
-	print("BATTLE seed=20260101 won=%s actions=%d dragon=%d k_hp=%.1f g_hp=%.1f slime_hp=[%.1f, %.1f, %.1f, %.1f]" % [str(b.won), b.action_count, b.greta_dragon_count, float(b._get_unit("katherine").hp), float(b._get_unit("greta").hp), float(b._get_unit("slime_a").hp), float(b._get_unit("slime_b").hp), float(b._get_unit("slime_c").hp), float(b._get_unit("slime_d").hp)])
+	print("BATTLE seed=20260101 won=%s actions=%d dragon=%d k_hp=%.1f j_hp=%.1f g_hp=%.1f slime_hp=[%.1f, %.1f, %.1f, %.1f]" % [str(b.won), b.action_count, b.greta_dragon_count, float(b._get_unit("katherine").hp), float(b._get_unit("judith").hp), float(b._get_unit("greta").hp), float(b._get_unit("slime_a").hp), float(b._get_unit("slime_b").hp), float(b._get_unit("slime_c").hp), float(b._get_unit("slime_d").hp)])
 	_check(b.action_count >= 20, "battle is long enough to show several turns (actions=%d)" % b.action_count)
 	var overlay_start := Time.get_ticks_msec()
 	while not b.result_panel.visible and Time.get_ticks_msec() - overlay_start < 8000:
@@ -403,7 +447,7 @@ func run() -> void:
 			if b.order_queue.has(sid) or b._get_unit(sid).alive: all_enemies_gone = false
 		_check(all_enemies_gone, "win clears all four dead slimes' entries from the order table")
 	else:
-		_check(not b._get_unit("katherine").alive and not b._get_unit("greta").alive, "defeat means both party members are down")
+		_check(not b._get_unit("katherine").alive and not b._get_unit("greta").alive and not b._get_unit("judith").alive, "defeat means all three party members are down")
 	_check(b.result_title.text == ("胜利！" if b.won else "失败…"), "result title matches the outcome")
 	var old_scene_id: int = b.get_instance_id()
 	b.retry_button.pressed.emit()
@@ -411,7 +455,7 @@ func run() -> void:
 	b = current_scene
 	await process_frame
 	_check(b.get_instance_id() != old_scene_id and b.mode == "deploy", "retry reloads into a fresh deployment phase")
-	var retry_hp_ok: bool = b.units.size() == 6 and is_equal_approx(float(b._get_unit("greta").hp), 170.0)
+	var retry_hp_ok: bool = b.units.size() == 7 and is_equal_approx(float(b._get_unit("greta").hp), 170.0)
 	for sid in slime_ids:
 		if not is_equal_approx(float(b._get_unit(sid).hp), 90.0): retry_hp_ok = false
 	_check(retry_hp_ok, "retry restores all four slimes to 90 HP and the party to full HP")

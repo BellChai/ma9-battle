@@ -11,12 +11,13 @@ const DRAG_RADIUS := 54.0
 
 const KATHERINE_START := Vector2(415.0, 310.0)
 const GRETA_START := Vector2(300.0, 360.0)
+const JUDITH_START := Vector2(370.0, 240.0)
 const SLIME_A_START := Vector2(700.0, 210.0)
 const SLIME_B_START := Vector2(700.0, 370.0)
 const SLIME_C_START := Vector2(820.0, 210.0)
 const SLIME_D_START := Vector2(820.0, 370.0)
 
-const AGILITY := {"katherine": 32.0, "greta": 20.0, "slime_a": 18.0, "slime_b": 18.0, "slime_c": 18.0, "slime_d": 18.0}
+const AGILITY := {"katherine": 32.0, "judith": 26.0, "greta": 20.0, "slime_a": 18.0, "slime_b": 18.0, "slime_c": 18.0, "slime_d": 18.0}
 ## Base movement was increased by 50%: 150 -> 225. The buffed range
 ## (previously 160) scales by the same 1.5 factor: 225 -> 240.
 const MOVE_BASE := 225.0
@@ -31,6 +32,7 @@ const KATHERINE_MAX_SHIELD := 35.0
 const KATHERINE_BUFF_TURNS := 3
 const KATHERINE_BUFF_DAMAGE := 1.5
 const GRETA_MAX_HP := 170.0
+const JUDITH_MAX_HP := 85.0
 ## Four slimes; each now has half of the previous 180 HP (90 each).
 const SLIME_MAX_HP := 90.0
 
@@ -39,9 +41,12 @@ const GRETA_WEIGHTS := {"poke": 0.20, "cat": 0.50, "dragon": 0.30}
 ## Current extra-action roll: shield 40%, buff 40%, none 20%.
 const KATHERINE_EXTRA_WEIGHTS := {"shield": 0.40, "buff": 0.40, "none": 0.20}
 
-## Greta's AoE aim search samples a 10 x 9 = 90 point grid over the movable
-## arena, plus the current positions of living enemies within that skill's range.
-## Dragon ignores the range restriction on both grid points and enemy positions.
+## Judith's roll: holy sword 30%, ranged light magic 40%, party heal 30%.
+const JUDITH_WEIGHTS := {"holy_sword": 0.30, "light": 0.40, "heal": 0.30}
+
+## Greta's and Judith's AoE aim search samples a 10 x 9 = 90 point grid over
+## the movable arena, plus living enemies within that skill's range. Dragon's
+## huge range includes the whole arena; light magic uses a 300px range.
 const AOE_GRID_COLS := 10
 const AOE_GRID_ROWS := 9
 
@@ -53,6 +58,7 @@ const PUSH_DISTANCE := 52.0
 const MAX_COLLISION_EVENTS := 64
 const UNIT_MASS := {
 	"katherine": 5.0,
+	"judith": 4.0,
 	"greta": 2.0,
 	"slime_a": 3.0,
 	"slime_b": 3.0,
@@ -66,7 +72,7 @@ const UNIT_MASS := {
 const PROTECTION_GROUPS := [
 	{
 		"protected": "greta",
-		"protectors": ["katherine"],
+		"protectors": ["katherine", "judith"],
 		"radius": 120.0,
 		"points": 36,
 		"sigma": 35.0,
@@ -75,7 +81,7 @@ const PROTECTION_GROUPS := [
 
 ## Every attack has a range. range is center-to-center, in viewport pixels.
 ## The dragon ray's 99999 range means "the whole field": it is always in range
-## when aimed at a living target, and it is truncated visually by the arena.
+## when aimed at a living target. Its visual beam is drawn to the viewport edge.
 const SKILLS := {
 	"stab": {"name": "剑刺", "range": 135.0, "damage": 10.0, "kind": "single"},
 	"poke": {"name": "树枝戳戳", "range": 100.0, "damage": 5.0, "kind": "single"},
@@ -83,6 +89,9 @@ const SKILLS := {
 	"cat": {"name": "黑猫投掷", "range": 330.0, "radius": 73.3333333333, "damage": 6.0, "kind": "cat"},
 	"dragon": {"name": "龙射线", "range": 99999.0, "width": 120.0, "damage": 24.0, "kind": "dragon"},
 	"bounce": {"name": "弹跳撞击", "range": 95.0, "damage": 4.0, "kind": "single"},
+	"holy_sword": {"name": "圣剑", "range": 125.0, "damage": 12.0, "kind": "single"},
+	"light": {"name": "光魔法", "range": 300.0, "radius": 80.0, "damage": 8.0, "kind": "light"},
+	"heal": {"name": "圣光治疗", "range": 99999.0, "heal": 20.0, "kind": "heal"},
 }
 
 const CAT_AIR_TIME := 0.42
