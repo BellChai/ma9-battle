@@ -10,6 +10,8 @@ const Cfg = preload("res://scripts/battle_config.gd")
 const Visual = preload("res://scripts/katherine_visual.gd")
 const SlimeVisual = preload("res://scripts/slime_visual.gd")
 const DamageText = preload("res://scripts/damage_number.gd")
+const Relations = preload("res://scripts/combat_relations.gd")
+const RelationArrows = preload("res://scripts/relation_arrows.gd")
 const GRETA_TEXTURE = preload("res://assets/characters/greta.png")
 const JUDITH_TEXTURE = preload("res://assets/characters/judith.png")
 const CAT_SHEET = preload("res://assets/effects/cat_sheet.png")
@@ -38,6 +40,14 @@ var _order_anim_survivors := 0
 
 # Protection assignments: protector id -> {point, protected_id, protected_name}
 var guard_assignments: Dictionary = {}
+var relations: RefCounted
+var planning_phase := "" # "" during deployment, "initial" during pre-battle command setup
+var tactical_pause := false
+var pause_after_turn_requested := false
+var _relation_drag_source := ""
+var _relation_drag_pos := Vector2.ZERO
+var _relation_drag_origin := Vector2.ZERO
+var _relation_hover_target := ""
 var _active_move_pushes: Array[Dictionary] = []
 var _active_move_next_push := 0
 
@@ -90,11 +100,13 @@ func _ready() -> void:
 	Engine.time_scale = 1.0
 	rng.randomize()
 	_setup_units()
+	relations = Relations.new()
+	_load_default_relations()
 	_recompute_guard_assignments()
 	order_queue = _simulate_order(int(Cfg.ORDER_PREVIEW))
 	_setup_visuals()
 	_build_ui()
-	banner_text = "布阵阶段 · 拖动凯瑟琳、格蕾塔和朱迪斯，然后点击「开战」"
+	banner_text = "布阵阶段 · 拖动凯瑟琳、格蕾塔和朱迪斯，然后点击「继续」"
 	queue_redraw()
 
 
@@ -258,6 +270,14 @@ func _battle_loop() -> void:
 		resolution = false
 		# Also runs on the killing blow, so dead units' remaining entries can be cleared.
 		await _update_order_after_turn()
+		if mode != "battle":
+			break
+		if pause_after_turn_requested:
+			_enter_tactical_pause()
+			while tactical_pause and mode == "battle":
+				await get_tree().process_frame
+			if mode != "battle":
+				break
 	if mode == "ended":
 		# Let the death cleanup / refill animation finish before covering it with the result panel.
 		await _wait(float(Cfg.RESULT_DELAY))
@@ -391,6 +411,47 @@ func _pick_nearest_enemy(unit: Dictionary) -> Dictionary:
 	return candidates[rng.randi_range(0, candidates.size() - 1)]
 
 
+func _load_default_relations() -> void:
+	relations.clear_all()
+	for entry in Cfg.DEFAULT_RELATIONS:
+		var source := _get_unit(str(entry.get("source", "")))
+		var target := _get_unit(str(entry.get("target", "")))
+		if not source.is_empty() and not target.is_empty():
+			relations.set_link(source, target)
+
+
+func _assigned_attack_target(unit: Dictionary) -> Dictionary:
+	if relations == null:
+		return {}
+	var link: Dictionary = relations.get_link(str(unit.id))
+	if link.is_empty() or str(link.kind) != str(Relations.ATTACK):
+		return {}
+	var target := _get_unit(str(link.target_id))
+	if target.is_empty() or not target.alive:
+		return {}
+	return target
+
+
+func _required_aoe_target_id(unit: Dictionary) -> String:
+	var target := _assigned_attack_target(unit)
+	return str(target.id) if not target.is_empty() else ""
+
+
+func _target_for_turn(unit: Dictionary) -> Dictionary:
+	# An explicit attack command takes priority over "nearest enemy".
+	var assigned := _assigned_attack_target(unit)
+	if not assigned.is_empty():
+		return assigned
+	return _pick_nearest_enemy(unit)
+
+
+func _single_target_after_move(unit: Dictionary, previous_target: Dictionary) -> Dictionary:
+	# An attack command is a fixed target and is never replaced by nearest.
+	var assigned := _assigned_attack_target(unit)
+	if not assigned.is_empty():
+		return assigned
+	return _retarget_after_move(unit, previous_target)
+
 func _make_aoe_grid() -> Array[Vector2]:
 	var points: Array[Vector2] = []
 	var cols := int(Cfg.AOE_GRID_COLS)
@@ -455,7 +516,7 @@ func _score_aoe_victims(unit: Dictionary, victims: Array[Dictionary], per_target
 	}
 
 
-func _best_aoe_aim(unit: Dictionary, skill_key: String) -> Dictionary:
+func _best_aoe_aim(unit: Dictionary, skill_key: String, required_target_id: String = "") -> Dictionary:
 	# Pick the landing point / ray direction with the highest net damage:
 	# damage to enemies minus damage to same-team units (including Greta
 	# herself for the cat). Only candidates that hit at least one enemy are
@@ -465,6 +526,16 @@ func _best_aoe_aim(unit: Dictionary, skill_key: String) -> Dictionary:
 	var best_points: Array[Vector2] = []
 	for point in _aoe_candidate_positions(unit, skill_key):
 		var victims: Array[Dictionary] = _aoe_victims_for_point(unit, skill_key, point)
+		if required_target_id != "":
+			# An explicit attack command must hit its assigned target; among the
+			# candidates that do, we still maximise net AoE damage.
+			var hits_required := false
+			for victim in victims:
+				if str(victim.id) == required_target_id:
+					hits_required = true
+					break
+			if not hits_required:
+				continue
 		var info: Dictionary = _score_aoe_victims(unit, victims, per_target)
 		if int(info.enemy_hits) <= 0:
 			continue
@@ -521,29 +592,29 @@ func _guard_point_weights(protected_unit: Dictionary, points: Array[Vector2], ra
 
 
 func _recompute_guard_assignments() -> void:
+	# Guard groups are derived from current relationships, not hard-coded ids.
+	# A -> B -> C chains simply produce one group per protected target.
 	guard_assignments.clear()
-	var already_assigned: Dictionary = {}
-	for relation in Cfg.PROTECTION_GROUPS:
-		var protected_id := str(relation.protected)
+	if relations == null:
+		return
+	for group in relations.guard_groups():
+		var protected_id := str(group.protected_id)
 		var protected_unit := _get_unit(protected_id)
 		if protected_unit.is_empty() or not protected_unit.alive:
 			continue
 		var protectors: Array[Dictionary] = []
-		for raw_id in relation.protectors:
-			var protector_id := str(raw_id)
-			if already_assigned.has(protector_id):
-				continue
-			var protector := _get_unit(protector_id)
+		for raw_id in group.protector_ids:
+			var protector := _get_unit(str(raw_id))
 			if protector.is_empty() or not protector.alive:
 				continue
 			protectors.append(protector)
 		if protectors.is_empty():
 			continue
-		var radius := float(relation.radius)
-		var all_points := _guard_ring_points(protected_unit.pos, radius, int(relation.points))
+		var radius := float(Cfg.GUARD_RADIUS)
+		var all_points := _guard_ring_points(protected_unit.pos, radius, int(Cfg.GUARD_POINT_COUNT))
 		if all_points.is_empty():
 			continue
-		var weights := _guard_point_weights(protected_unit, all_points, radius, float(relation.sigma))
+		var weights := _guard_point_weights(protected_unit, all_points, radius, float(Cfg.GUARD_WEIGHT_SIGMA))
 		var ranked: Array[int] = []
 		for i in range(all_points.size()):
 			ranked.append(i)
@@ -562,7 +633,6 @@ func _recompute_guard_assignments() -> void:
 					"protected_id": protected_id,
 					"protected_name": str(protected_unit.name),
 				}
-				already_assigned[protector.id] = true
 
 
 func _assign_guard_points(protectors: Array[Dictionary], points: Array[Vector2]) -> Dictionary:
@@ -857,9 +927,11 @@ func _run_turn(unit_id: String) -> void:
 	if mode != "battle":
 		return
 
-	var target := _pick_nearest_enemy(unit)
+	var target := _target_for_turn(unit)
 	if target.is_empty():
 		return
+	if not _assigned_attack_target(unit).is_empty():
+		_log("%s 正在攻击 %s。" % [unit.name, target.name], Cfg.COLOR_BLUE)
 	var can_hit_now := _can_hit(unit, target, skill)
 	var max_move: float = _max_move_for(unit)
 	var should_move := false
@@ -912,15 +984,16 @@ func _run_turn(unit_id: String) -> void:
 	elif is_aoe_attack:
 		# AoE attacks choose a new aim point from the post-move position by
 		# maximizing net damage, rather than simply aiming at the nearest enemy.
-		var aim: Dictionary = _best_aoe_aim(unit, skill_key)
+		var aim: Dictionary = _best_aoe_aim(unit, skill_key, _required_aoe_target_id(unit))
 		if not aim.is_empty():
 			cast_target = {"pos": aim.point, "id": "aim", "name": "落点"}
 			cast_possible = true
 			_log("%s【%s】选择落点：敌伤 %d − 友伤 %d ＝ 净伤 %d。" % [unit.name, skill.name, int(aim.enemy_damage), int(aim.ally_damage), int(aim.score)], Cfg.COLOR_BLUE)
 	else:
-		# Katherine, Greta's poke and all slimes keep the old flow: reselect the
-		# nearest enemy from the new position, then check the chosen skill's range.
-		cast_target = _retarget_after_move(unit, target)
+		# A single-target character with an attack command keeps that fixed target
+		# regardless of other enemies' distances.  Without a command it reselects
+		# the nearest enemy from the new position, as before.
+		cast_target = _single_target_after_move(unit, target)
 		cast_possible = not cast_target.is_empty() and _can_hit(unit, cast_target, skill)
 	if cast_possible:
 		await _cast_skill(unit, cast_target, skill_key)
@@ -1327,6 +1400,8 @@ func _apply_damage(target: Dictionary, amount: float, source: Dictionary, skill_
 		target.buff_turns = 0
 		if target.team == "enemy":
 			_set_unit_anim_state(target, "death")
+		if relations != null:
+			relations.remove_unit(str(target.id))
 		_recompute_guard_assignments()
 		_log("%s 倒下了！" % target.name, Cfg.COLOR_GOLD)
 		DamageText.pop_ex(self, feet, "倒下", Cfg.COLOR_MUTED, 22, Vector2(0.0, -34.0))
@@ -1371,7 +1446,20 @@ func _finish_battle(victory: bool) -> void:
 # ---------------------------------------------------------------------------
 
 func _unhandled_input(event: InputEvent) -> void:
-	if mode != "deploy":
+	if event is InputEventKey and event.pressed and not event.echo:
+		if event.keycode == int(Cfg.TACTICAL_PAUSE_KEY) or event.physical_keycode == int(Cfg.TACTICAL_PAUSE_KEY):
+			if mode == "battle":
+				if tactical_pause:
+					_resume_from_tactical_pause()
+				elif not paused:
+					pause_after_turn_requested = not pause_after_turn_requested
+					_log("本回合结束后将进入战术暂停。" if pause_after_turn_requested else "已取消回合结束后的暂停。", Cfg.COLOR_GOLD)
+					queue_redraw()
+				return
+	if _relation_edit_active():
+		_handle_relation_input(event)
+		return
+	if mode != "deploy" or planning_phase != "":
 		return
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed:
@@ -1387,6 +1475,254 @@ func _unhandled_input(event: InputEvent) -> void:
 			hovered_id = _pick_party_at(event.position)
 		queue_redraw()
 
+
+# ---------------------------------------------------------------------------
+# Relationship editing: data lives in CombatRelations; this is only one view.
+# ---------------------------------------------------------------------------
+
+func _live_relation_links() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if relations == null:
+		return out
+	for link in relations.links():
+		var source := _get_unit(str(link.source_id))
+		var target := _get_unit(str(link.target_id))
+		if source.is_empty() or target.is_empty() or not source.alive or not target.alive:
+			continue
+		if relations.kind_for_pair(source, target) != str(link.kind):
+			continue
+		out.append(link)
+	return out
+
+
+func _relation_palette(kind: String) -> Array:
+	if kind == str(Relations.ATTACK):
+		return [Color("ffc66e"), Color("ff7a70"), Color("ffd39b")]
+	return [Color("70e2d2"), Color("b6f2cf"), Color("aef1e0")]
+
+
+func _relation_label(kind: String) -> String:
+	return "攻击" if kind == str(Relations.ATTACK) else "守护"
+
+
+func _relation_bend_index(source_id: String, target_id: String) -> int:
+	var ids: Array[String] = []
+	for link in relations.links():
+		if str(link.target_id) != target_id:
+			continue
+		if str(link.source_id) != source_id:
+			ids.append(str(link.source_id))
+	ids.append(source_id)
+	ids.sort()
+	return ids.find(source_id)
+
+
+func _relation_bend_for(source_id: String, target_id: String) -> float:
+	# Fan arrows sharing a target: alternate above/below, with growing arcs.
+	var idx := maxi(_relation_bend_index(source_id, target_id), 0)
+	var side := 1.0 if idx % 2 == 0 else -1.0
+	return side * (28.0 + 16.0 * float(int(idx / 2)))
+
+
+func _relation_curve_for(link: Dictionary) -> Array[Vector2]:
+	var source := _get_unit(str(link.source_id))
+	var target := _get_unit(str(link.target_id))
+	if source.is_empty() or target.is_empty():
+		return []
+	var bend := _relation_bend_for(str(link.source_id), str(link.target_id))
+	return RelationArrows.sample_curve(source.pos, target.pos, bend)
+
+
+func _draw_diamond_at(center: Vector2, radius: float, color: Color) -> void:
+	draw_colored_polygon(PackedVector2Array([center + Vector2(0.0, -radius), center + Vector2(radius, 0.0), center + Vector2(0.0, radius), center + Vector2(-radius, 0.0)]), color)
+
+
+func _draw_relation_label(text: String, at: Vector2, color: Color, alpha: float) -> void:
+	var font := ThemeDB.fallback_font
+	var fs := 13
+	var text_size: Vector2 = font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs)
+	var rect := Rect2(at.x - text_size.x * 0.5 - 5.0, at.y - text_size.y - 5.0, text_size.x + 10.0, text_size.y + 5.0)
+	draw_rect(rect, Color(0.05, 0.08, 0.12, 0.80 * alpha))
+	draw_rect(rect, Color(color.r, color.g, color.b, 0.42 * alpha), false, 1.0)
+	draw_string(font, Vector2(rect.position.x + 5.0, rect.position.y + text_size.y - 1.0), text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs, Color(color.r, color.g, color.b, alpha))
+
+
+func _draw_relation_link(link: Dictionary, alpha: float) -> void:
+	var target := _get_unit(str(link.target_id))
+	var curve := _relation_curve_for(link)
+	if target.is_empty() or curve.size() < 2:
+		return
+	var kind := str(link.kind)
+	var palette := _relation_palette(kind)
+	RelationArrows.draw_arrow(self, curve, palette[0], palette[1], 3.2, alpha, false, 12.0)
+	for t in [0.32, 0.68]:
+		var dot_color: Color = palette[2]
+		dot_color.a = 0.85 * alpha
+		_draw_diamond_at(RelationArrows.point_at(curve, float(t)), 3.6, dot_color)
+	var label_pos := RelationArrows.point_at(curve, 0.5) + Vector2(0.0, -12.0)
+	var label_color: Color = palette[2]
+	_draw_relation_label("%s %s" % [_relation_label(kind), str(target.name)], label_pos, label_color, alpha)
+
+
+func _draw_relation_arrows() -> void:
+	if relations == null:
+		return
+	if not (mode == "battle" or (mode == "deploy" and planning_phase == "initial")):
+		return
+	var editing := _relation_edit_active()
+	var master_alpha := 1.0 if editing else 0.40
+	for link in _live_relation_links():
+		if str(link.source_id) == _relation_drag_source:
+			continue
+		_draw_relation_link(link, master_alpha)
+	if _relation_drag_source != "":
+		_draw_relation_preview()
+
+
+func _draw_relation_preview() -> void:
+	var source := _get_unit(_relation_drag_source)
+	if source.is_empty() or not source.alive:
+		return
+	var target := _get_unit(_relation_hover_target)
+	var kind := ""
+	if not target.is_empty() and target.alive:
+		kind = relations.kind_for_pair(source, target)
+	if kind != "":
+		var bend := _relation_bend_for(str(source.id), str(target.id))
+		var curve := RelationArrows.sample_curve(source.pos, target.pos, bend)
+		var palette := _relation_palette(kind)
+		RelationArrows.draw_arrow(self, curve, palette[0], palette[1], 3.8, 1.0, false, 12.0)
+		_draw_diamond_at(RelationArrows.point_at(curve, 0.5), 4.5, palette[2])
+		var label_pos := RelationArrows.point_at(curve, 0.5) + Vector2(0.0, -12.0)
+		_draw_relation_label("%s %s" % [_relation_label(kind), str(target.name)], label_pos, palette[2], 1.0)
+		draw_arc(target.pos, float(Cfg.DRAG_RADIUS) - 12.0, 0.0, TAU, 48, palette[2], 2.5, true)
+		draw_arc(source.pos, 40.0, 0.0, TAU, 40, Color(palette[0], 0.7), 2.0, true)
+		return
+	var endpoint: Vector2 = _relation_drag_pos
+	var distance: float = source.pos.distance_to(endpoint)
+	if distance > 1.0:
+		var bend := clampf(distance * 0.18, 16.0, 56.0)
+		var curve := RelationArrows.sample_curve(source.pos, endpoint, bend, 26.0, 0.0, 24)
+		RelationArrows.draw_arrow(self, curve, Color("b7c7dc"), Color("9fb1c8"), 2.8, 0.95, true, 10.0)
+		_draw_relation_label("松开：取消当前关系", endpoint + Vector2(0.0, -22.0), Color("cfdbea"), 0.95)
+	draw_arc(source.pos, 40.0, 0.0, TAU, 40, Color(0.72, 0.81, 0.92, 0.75), 2.0, true)
+
+
+func _pick_any_unit_at(point: Vector2, max_distance: float = 54.0) -> String:
+	var best := max_distance + 0.01
+	var found := ""
+	for u in units:
+		if not u.alive:
+			continue
+		var d: float = u.pos.distance_to(point)
+		if d < best:
+			best = d
+			found = str(u.id)
+	return found
+
+
+func _relation_arrow_source_at(point: Vector2) -> String:
+	var best := 15.0
+	var found := ""
+	for link in _live_relation_links():
+		var curve := _relation_curve_for(link)
+		if curve.size() < 2:
+			continue
+		var d := RelationArrows.distance_to_polyline(point, curve)
+		if d < best:
+			best = d
+			found = str(link.source_id)
+	return found
+
+
+func _relation_source_at(point: Vector2) -> String:
+	var inner := _pick_any_unit_at(point, 28.0)
+	if inner != "":
+		return inner
+	var arrow_source := _relation_arrow_source_at(point)
+	if arrow_source != "":
+		return arrow_source
+	return _pick_any_unit_at(point, float(Cfg.DRAG_RADIUS))
+
+
+func _handle_relation_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
+		if event.pressed:
+			_begin_relation_drag(event.position)
+		else:
+			_finish_relation_drag(event.position)
+		queue_redraw()
+	elif event is InputEventMouseMotion and _relation_drag_source != "":
+		_update_relation_drag(event.position)
+		queue_redraw()
+
+
+func _begin_relation_drag(point: Vector2) -> void:
+	if not _relation_edit_active():
+		return
+	var source_id := _relation_source_at(point)
+	if source_id == "":
+		return
+	_relation_drag_source = source_id
+	_relation_drag_origin = point
+	_relation_drag_pos = point
+	_relation_hover_target = ""
+	_update_relation_drag(point)
+	queue_redraw()
+
+
+func _update_relation_drag(point: Vector2) -> void:
+	_relation_drag_pos = point
+	_relation_hover_target = ""
+	if _relation_drag_source == "":
+		return
+	var candidate_id := _pick_any_unit_at(point, 60.0)
+	if candidate_id == "" or candidate_id == _relation_drag_source:
+		return
+	var source := _get_unit(_relation_drag_source)
+	var candidate := _get_unit(candidate_id)
+	if not source.is_empty() and not candidate.is_empty() and relations.kind_for_pair(source, candidate) != "":
+		_relation_hover_target = candidate_id
+
+
+func _finish_relation_drag(point: Vector2) -> void:
+	if _relation_drag_source == "":
+		return
+	var source_id: String = _relation_drag_source
+	_update_relation_drag(point)
+	var target_id: String = _relation_hover_target
+	var moved: bool = point.distance_to(_relation_drag_origin) >= 10.0
+	_relation_drag_source = ""
+	_relation_hover_target = ""
+	if target_id != "":
+		_set_relation_from_ui(source_id, target_id)
+	elif moved:
+		_clear_relation_from_ui(source_id)
+	queue_redraw()
+
+
+func _set_relation_from_ui(source_id: String, target_id: String) -> void:
+	var source := _get_unit(source_id)
+	var target := _get_unit(target_id)
+	if source.is_empty() or target.is_empty():
+		return
+	var kind: String = relations.kind_for_pair(source, target)
+	if kind == "":
+		return
+	relations.set_link(source, target)
+	_recompute_guard_assignments()
+	_log("%s → %s：%s。" % [source.name, target.name, _relation_label(kind)], Cfg.COLOR_GOLD)
+	queue_redraw()
+
+
+func _clear_relation_from_ui(source_id: String) -> void:
+	if relations == null or not relations.has_link(source_id):
+		return
+	var source := _get_unit(source_id)
+	relations.clear(source_id)
+	_recompute_guard_assignments()
+	_log("%s 的关系已取消。" % str(source.get("name", source_id)), Cfg.COLOR_MUTED)
+	queue_redraw()
 
 func _pick_party_at(point: Vector2) -> String:
 	var best := float(Cfg.DRAG_RADIUS) + 0.01
@@ -1421,10 +1757,83 @@ func _end_drag() -> void:
 	dragging_id = ""
 
 
+func _on_primary_pressed() -> void:
+	# The big gold button advances the staged flow: deploy -> command setup -> battle.
+	if mode == "deploy":
+		if planning_phase == "":
+			_enter_initial_relation_planning()
+		elif planning_phase == "initial":
+			_start_battle()
+	elif mode == "battle" and tactical_pause:
+		_resume_from_tactical_pause()
+
+
+func _enter_initial_relation_planning() -> void:
+	if mode != "deploy" or planning_phase != "":
+		return
+	planning_phase = "initial"
+	dragging_id = ""
+	hovered_id = ""
+	_relation_drag_source = ""
+	_relation_hover_target = ""
+	start_button.text = "继续 · 开战"
+	banner_text = "战前关系设置 · 拖出箭头设置守护 / 攻击"
+	queue_redraw()
+
+
+func _relation_edit_active() -> bool:
+	return (mode == "deploy" and planning_phase == "initial") or (mode == "battle" and tactical_pause)
+
+
+func _enter_tactical_pause() -> void:
+	if mode != "battle" or tactical_pause:
+		return
+	tactical_pause = true
+	pause_after_turn_requested = false
+	paused = false
+	actor = ""
+	resolution = false
+	dragging_id = ""
+	_relation_drag_source = ""
+	_relation_hover_target = ""
+	Engine.time_scale = 1.0
+	_refresh_control_texts()
+	start_button.text = "继续战斗"
+	start_button.show()
+	speed_button.hide()
+	pause_button.hide()
+	restart_button.hide()
+	banner_text = "战术暂停 · 本回合已结束 · 拖动箭头调整关系"
+	_log("战术暂停：调整守护 / 攻击关系，按空格或「继续战斗」恢复。", Cfg.COLOR_GOLD)
+	queue_redraw()
+
+
+func _resume_from_tactical_pause() -> void:
+	if not tactical_pause:
+		return
+	tactical_pause = false
+	pause_after_turn_requested = false
+	_relation_drag_source = ""
+	_relation_hover_target = ""
+	start_button.hide()
+	speed_button.show()
+	pause_button.show()
+	restart_button.show()
+	Engine.time_scale = normal_speed
+	_refresh_control_texts()
+	banner_text = "战斗继续！行动顺序已恢复。"
+	_log("战斗继续！", Cfg.COLOR_CREAM)
+	queue_redraw()
+
 func _start_battle() -> void:
 	if mode != "deploy":
 		return
 	mode = "battle"
+	planning_phase = ""
+	tactical_pause = false
+	pause_after_turn_requested = false
+	_relation_drag_source = ""
+	_relation_hover_target = ""
 	action_count = 0
 	greta_dragon_count = 0
 	round_clock = 0.0
@@ -1453,7 +1862,7 @@ func _start_battle() -> void:
 
 
 func _cycle_speed() -> void:
-	if mode != "battle":
+	if mode != "battle" or tactical_pause:
 		return
 	var idx := Cfg.SPEED_STEPS.find(normal_speed)
 	idx = (idx + 1) % Cfg.SPEED_STEPS.size()
@@ -1464,7 +1873,7 @@ func _cycle_speed() -> void:
 
 
 func _toggle_pause() -> void:
-	if mode != "battle":
+	if mode != "battle" or tactical_pause:
 		return
 	paused = not paused
 	Engine.time_scale = 0.0 if paused else normal_speed
@@ -1525,6 +1934,8 @@ func _process(delta: float) -> void:
 			_heal_fx.remove_at(i)
 	if dragging_id != "" and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
 		_end_drag()
+	if _relation_drag_source != "" and not Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		_finish_relation_drag(_relation_drag_pos)
 	queue_redraw()
 
 
@@ -1552,7 +1963,7 @@ func _draw() -> void:
 		var point := Cfg.FIELD_RECT.position + Vector2(15.0 + fposmod(i * 137.0, inner_w), 18.0 + fposmod(i * 83.0, inner_h))
 		draw_line(point, point + Vector2(sin(dust_clock * 0.7 + i) * 3.0, -7.0), Color("a9b38a"), 2.0)
 	draw_rect(Cfg.ARENA, Color(0.05, 0.08, 0.06, 0.28), false, 1.5)
-	if mode == "deploy":
+	if mode == "deploy" and planning_phase == "":
 		draw_rect(Cfg.DEPLOY_RECT, Color(0.62, 0.82, 0.96, 0.09))
 		draw_rect(Cfg.DEPLOY_RECT, Color(0.70, 0.90, 1.0, 0.65), false, 2.0)
 		draw_string(font, Cfg.DEPLOY_RECT.position + Vector2(6.0, 20.0), "布阵区 · 可拖动角色", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Color("d6e9f5"))
@@ -1560,16 +1971,18 @@ func _draw() -> void:
 		_draw_cat_telegraph()
 	_draw_deploy_selection()
 	_draw_all_units()
+	_draw_relation_arrows()
 	_draw_foreground_effects()
-	if mode != "deploy":
+	if mode != "deploy" or planning_phase == "initial":
 		_draw_status_bars(font)
 	_draw_order_table(font)
 	_draw_top_banner(font)
 	_draw_bottom_hud(font)
+	_draw_tactical_pause_frame(font)
 
 
 func _draw_deploy_selection() -> void:
-	if mode != "deploy":
+	if mode != "deploy" or planning_phase != "":
 		return
 	for u in units:
 		if u.team != "party" or not u.alive:
@@ -1855,6 +2268,52 @@ func _draw_order_token(font: Font, unit_id: String, slot_pos: Vector2, alpha: fl
 	draw_string(font, slot_pos + Vector2(30.0, 17.0), str(unit.name), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(0.96, 0.91, 0.84, alpha))
 
 
+func _draw_tactical_pause_frame(font: Font) -> void:
+	if not tactical_pause:
+		return
+	# A lightly tinted screen plus a breathing gradient border makes the
+	# tactical pause unmistakable without hiding the battlefield.
+	draw_rect(Rect2(0.0, 0.0, 960.0, 640.0), Color(0.03, 0.05, 0.09, 0.06))
+	var inset := 6.0
+	var x0 := inset
+	var y0 := inset
+	var x1 := 960.0 - inset
+	var y1 := 640.0 - inset
+	var per_edge := 20
+	var points: Array[Vector2] = []
+	for i in range(per_edge):
+		var t := float(i) / float(per_edge)
+		points.append(Vector2(lerpf(x0, x1, t), y0))
+	for i in range(per_edge):
+		var t := float(i) / float(per_edge)
+		points.append(Vector2(x1, lerpf(y0, y1, t)))
+	for i in range(per_edge):
+		var t := float(i) / float(per_edge)
+		points.append(Vector2(lerpf(x1, x0, t), y1))
+	for i in range(per_edge):
+		var t := float(i) / float(per_edge)
+		points.append(Vector2(x0, lerpf(y1, y0, t)))
+	points.append(points[0])
+	var teal := Color("66e5d0")
+	var gold := Color("ffd27a")
+	var gradients := PackedColorArray()
+	var glow := PackedColorArray()
+	for i in range(points.size()):
+		var t := float(i) / float(points.size())
+		var mix := 0.5 + 0.5 * sin(TAU * (t * 2.0 + dust_clock * 0.32))
+		var col := teal.lerp(gold, mix)
+		col.a = 0.90
+		gradients.append(col)
+		glow.append(Color(col.r, col.g, col.b, 0.16))
+	draw_polyline_colors(PackedVector2Array(points), glow, 20.0, true)
+	draw_polyline_colors(PackedVector2Array(points), gradients, 5.0, true)
+	# Small corner ornaments echo the arrow glow.
+	var corners: Array[Vector2] = [Vector2(x0 + 30.0, y0 + 30.0), Vector2(x1 - 30.0, y0 + 30.0), Vector2(x1 - 30.0, y1 - 30.0), Vector2(x0 + 30.0, y1 - 30.0)]
+	for corner in corners:
+		var c: Color = teal.lerp(gold, 0.5 + 0.5 * sin(dust_clock * 1.8 + corner.x * 0.01))
+		draw_arc(corner, 14.0, 0.0, TAU, 20, Color(c.r, c.g, c.b, 0.80), 2.0, true)
+		draw_circle(corner, 2.5, Color(c.r, c.g, c.b, 0.85))
+
 func _draw_order_table(font: Font) -> void:
 	var panel_rect := Rect2(Cfg.ORDER_ORIGIN - Vector2(4.0, 4.0), Vector2(Cfg.ORDER_CELL_SIZE.x + 8.0, Cfg.ORDER_PREVIEW * Cfg.ORDER_CELL_SIZE.y + (Cfg.ORDER_PREVIEW - 1) * Cfg.ORDER_GAP.y + 8.0))
 	draw_rect(panel_rect, Cfg.COLOR_PANEL)
@@ -1893,19 +2352,31 @@ func _draw_order_table(font: Font) -> void:
 func _draw_top_banner(font: Font) -> void:
 	if banner_text != "":
 		draw_string(font, Vector2(32.0, 34.0), banner_text, HORIZONTAL_ALIGNMENT_LEFT, 660.0, 21, Cfg.COLOR_CREAM)
-	if paused:
+	if tactical_pause:
+		draw_string(font, Vector2(720.0, 34.0), "战术暂停", HORIZONTAL_ALIGNMENT_RIGHT, 210.0, 18, Cfg.COLOR_GOLD)
+	elif paused:
 		draw_string(font, Vector2(720.0, 34.0), "已暂停", HORIZONTAL_ALIGNMENT_RIGHT, 210.0, 18, Cfg.COLOR_GOLD)
+	elif pause_after_turn_requested:
+		draw_string(font, Vector2(690.0, 34.0), "本回合结束后暂停", HORIZONTAL_ALIGNMENT_RIGHT, 240.0, 15, Cfg.COLOR_GOLD)
 	else:
 		draw_string(font, Vector2(690.0, 34.0), "行动顺序 · 接下来 %d 步" % int(Cfg.ORDER_PREVIEW), HORIZONTAL_ALIGNMENT_RIGHT, 240.0, 15, Cfg.COLOR_MUTED)
 
 
 func _draw_bottom_hud(font: Font) -> void:
 	draw_line(Vector2(24.0, 450.0), Vector2(936.0, 450.0), Color(1.0, 1.0, 1.0, 0.07), 1.0)
-	if mode == "deploy":
+	if _relation_edit_active():
+		draw_string(font, Vector2(32.0, 484.0), "关系编辑：从角色拖出箭头，或拖动已有箭头；青色=守护，橙金=攻击。", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Cfg.COLOR_CREAM)
+		draw_string(font, Vector2(32.0, 516.0), "拖到空白处（虚线预览）松手 = 取消该角色当前的关系。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
+		draw_string(font, Vector2(32.0, 548.0), "每名角色只能有一个关系；默认凯瑟琳、朱迪斯守护格蕾塔，可组成守护链。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
+		if tactical_pause:
+			draw_string(font, Vector2(32.0, 580.0), "当前为战术暂停 · 按空格或点击「继续战斗」恢复。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_GOLD)
+		else:
+			draw_string(font, Vector2(32.0, 580.0), "战前设置 · 调整完毕后点击「继续 · 开战」开始战斗。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_GOLD)
+	elif mode == "deploy":
 		draw_string(font, Vector2(32.0, 484.0), "拖动角色调整站位。只能放在左侧布阵区，角色之间至少保持一点距离。", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Cfg.COLOR_CREAM)
-		draw_string(font, Vector2(32.0, 516.0), "点击「开战」后，角色会按各自的技能权重自动行动；你只需观战，可暂停或加速。", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Cfg.COLOR_MUTED)
-		draw_string(font, Vector2(32.0, 548.0), "左侧行动序列按敏捷提前算好接下来 %d 步；轮到谁就直接行动，不用再等读条。" % int(Cfg.ORDER_PREVIEW), HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
-		draw_string(font, Vector2(32.0, 580.0), "凯瑟琳和朱迪斯会前往格蕾塔身边的护卫点；异阵营碰撞按重量撞开或反弹。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
+		draw_string(font, Vector2(32.0, 516.0), "点击「继续」进入战前关系设置，再按一次「继续 · 开战」才开始战斗。", HORIZONTAL_ALIGNMENT_LEFT, -1, 16, Cfg.COLOR_MUTED)
+		draw_string(font, Vector2(32.0, 548.0), "战斗中按空格：会在本回合结束后进入战术暂停，可以重画守护 / 攻击关系。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
+		draw_string(font, Vector2(32.0, 580.0), "凯瑟琳和朱迪斯默认守护格蕾塔；关系会用弧形箭头显示。", HORIZONTAL_ALIGNMENT_LEFT, -1, 15, Cfg.COLOR_MUTED)
 	else:
 		for i in range(battle_log.size()):
 			var entry: Dictionary = battle_log[i]
@@ -1953,8 +2424,8 @@ func _make_button(parent: Node, text: String, btn_pos: Vector2, btn_size: Vector
 func _build_ui() -> void:
 	ui_layer = CanvasLayer.new()
 	add_child(ui_layer)
-	start_button = _make_button(ui_layer, "开  战", Vector2(740.0, 556.0), Vector2(184.0, 62.0), 26, true)
-	start_button.pressed.connect(_start_battle)
+	start_button = _make_button(ui_layer, "继  续", Vector2(740.0, 556.0), Vector2(184.0, 62.0), 26, true)
+	start_button.pressed.connect(_on_primary_pressed)
 	speed_button = _make_button(ui_layer, "速度 ×1", Vector2(694.0, 578.0), Vector2(108.0, 44.0), 16)
 	speed_button.pressed.connect(_cycle_speed)
 	pause_button = _make_button(ui_layer, "暂停", Vector2(808.0, 578.0), Vector2(76.0, 44.0), 16)

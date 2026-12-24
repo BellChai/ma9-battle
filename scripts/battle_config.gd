@@ -66,18 +66,19 @@ const UNIT_MASS := {
 	"slime_d": 3.0,
 }
 
-## Reusable protection relation data. Every protector in a group competes for
-## the highest-weight guard points on the ring around its protected unit.
-## A unit is only assigned to one group (first valid group wins).
-const PROTECTION_GROUPS := [
-	{
-		"protected": "greta",
-		"protectors": ["katherine", "judith"],
-		"radius": 120.0,
-		"points": 36,
-		"sigma": 35.0,
-	},
+## Initial command relationships for a fresh run.  Same-team pairs mean guard;
+## opposing pairs mean attack (the CombatRelations registry decides the kind).
+## These are editable before battle and while tactically paused.
+const DEFAULT_RELATIONS := [
+	{"source": "katherine", "target": "greta"},
+	{"source": "judith", "target": "greta"},
 ]
+## Guard ring settings applied to every guard group (one group per guard target).
+const GUARD_RADIUS := 120.0
+const GUARD_POINT_COUNT := 36
+const GUARD_WEIGHT_SIGMA := 35.0
+## Press to schedule a tactical pause at the end of the current turn.
+const TACTICAL_PAUSE_KEY := KEY_SPACE
 
 ## Every attack has a range. range is center-to-center, in viewport pixels.
 ## The dragon ray's 99999 range means "the whole field": it is always in range

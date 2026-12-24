@@ -4,6 +4,7 @@ extends SceneTree
 
 var failures := 0
 const Cfg = preload("res://scripts/battle_config.gd")
+const RelationArrows = preload("res://scripts/relation_arrows.gd")
 
 func _initialize() -> void:
 	run.call_deferred()
@@ -339,7 +340,116 @@ func run() -> void:
 	await b._cast_heal(jud, Cfg.SKILLS.heal)
 	_check(is_equal_approx(float(k.hp), 70.0) and is_equal_approx(float(g.hp), 170.0) and is_equal_approx(float(jud.hp), 85.0) and is_equal_approx(float(sa.hp), 50.0), "Judith's heal restores 20 HP to every living ally, caps at max HP, and never heals enemies")
 
-	# --- Precomputed action order -----------------------------------------	b = await _load_arena()
+	# --- Relationship registry, guard chains and attack commands ------------
+	b = await _load_arena()
+	k = b._get_unit("katherine"); g = b._get_unit("greta"); jud = b._get_unit("judith")
+	sa = b._get_unit("slime_a"); sb = b._get_unit("slime_b"); sc = b._get_unit("slime_c"); sd = b._get_unit("slime_d")
+	var ri_k: Dictionary = b.relations.get_link("katherine")
+	var ri_j: Dictionary = b.relations.get_link("judith")
+	_check(str(ri_k.get("kind", "")) == "guard" and str(ri_k.get("target_id", "")) == "greta" and str(ri_j.get("kind", "")) == "guard" and str(ri_j.get("target_id", "")) == "greta", "a fresh run defaults Katherine and Judith to guarding Greta")
+	_check(not b.relations.has_link("greta") and not b.relations.has_link("slime_a"), "units without a command have no relationship")
+	b.relations.clear_all()
+	_check(b.relations.set_link(jud, g) and b.relations.set_link(g, k), "guard commands allow a chain: Judith guards Greta and Greta guards Katherine")
+	_check(b.relations.guard_groups().size() == 2, "guard groups are derived per guarded target (two groups for the chain)")
+	b.relations.set_link(k, g)
+	_check(str(b.relations.get_link("katherine").kind) == "guard", "pointing at an ally records a guard command")
+	b.relations.set_link(k, sb)
+	_check(str(b.relations.get_link("katherine").kind) == "attack" and str(b.relations.get_link("katherine").target_id) == "slime_b" and b.relations.links().size() == 3, "pointing at an enemy creates an attack command and replaces the source's outgoing link")
+	b._recompute_guard_assignments()
+	_check(b.guard_assignments.has("judith") and b.guard_assignments.has("greta") and not b.guard_assignments.has("katherine"), "guard assignments follow the live chain and attack-linked Katherine gets no guard point")
+	k.pos = Vector2(300.0, 300.0); sa.pos = Vector2(380.0, 300.0); sb.pos = Vector2(800.0, 300.0)
+	sc.pos = Vector2(850.0, 260.0); sd.pos = Vector2(850.0, 340.0); g.pos = Vector2(250.0, 420.0); jud.pos = Vector2(200.0, 200.0)
+	_check(b._pick_nearest_enemy(k).id == "slime_a", "slime A is still the nearest enemy to Katherine")
+	_check(b._target_for_turn(k).id == "slime_b", "Katherine's attack command targets slime B even though slime A is nearer")
+	_check(b._single_target_after_move(k, sa).id == "slime_b", "single-target selection after movement keeps the commanded slime B")
+	b.relations.clear("katherine")
+	_check(b._target_for_turn(k).id == "slime_a", "clearing an attack command falls back to the nearest enemy")
+	b.relations.clear_all()
+	g.pos = Vector2(300.0, 320.0); sa.pos = Vector2(650.0, 300.0); sb.pos = Vector2(660.0, 320.0); sc.pos = Vector2(660.0, 340.0); sd.pos = Vector2(800.0, 320.0); k.pos = Vector2(500.0, 420.0); jud.pos = Vector2(200.0, 200.0)
+	b.relations.set_link(g, sd)
+	var ri_required: String = b._required_aoe_target_id(g)
+	var ri_dragon_aim: Dictionary = b._best_aoe_aim(g, "dragon", ri_required)
+	var ri_dragon_ids: Array[String] = []
+	if not ri_dragon_aim.is_empty():
+		for ri_v in b._aoe_victims_for_point(g, "dragon", ri_dragon_aim.point): ri_dragon_ids.append(ri_v.id)
+	_check(ri_required == "slime_d" and not ri_dragon_aim.is_empty() and ri_dragon_ids.has("slime_d"), "an AoE with an attack command only accepts landing points that hit its commanded enemy")
+	_check(b._best_aoe_aim(g, "cat", "slime_d").is_empty(), "the commanded enemy cannot be reached by an AoE when out of range, so that aim passes")
+
+	# --- Arrow geometry and pre-battle relationship editing ----------------
+	var ri_curve: Array[Vector2] = RelationArrows.sample_curve(Vector2(0.0, 0.0), Vector2(200.0, 0.0), 36.0)
+	_check(ri_curve.size() > 2 and ri_curve[ri_curve.size() / 2].y < -1.0, "relationship arrows are sampled as curved arcs, not straight lines")
+	b = await _load_arena()
+	k = b._get_unit("katherine"); g = b._get_unit("greta"); jud = b._get_unit("judith"); sb = b._get_unit("slime_b")
+	b.start_button.pressed.emit()
+	_check(b.planning_phase == "initial" and b._relation_edit_active(), "the pre-battle relationship editor is active after the first continue")
+	var ri_press := InputEventMouseButton.new()
+	ri_press.button_index = MOUSE_BUTTON_LEFT; ri_press.pressed = true; ri_press.position = k.pos
+	b._unhandled_input(ri_press)
+	_check(b._relation_drag_source == "katherine", "mouse press on Katherine starts a relationship drag in setup")
+	var ri_motion := InputEventMouseMotion.new()
+	ri_motion.position = sb.pos
+	b._unhandled_input(ri_motion)
+	_check(b._relation_hover_target == "slime_b", "dragging over an enemy previews an attack relationship")
+	var ri_release := InputEventMouseButton.new()
+	ri_release.button_index = MOUSE_BUTTON_LEFT; ri_release.pressed = false; ri_release.position = sb.pos
+	b._unhandled_input(ri_release)
+	_check(b._relation_drag_source == "" and str(b.relations.get_link("katherine").kind) == "attack" and str(b.relations.get_link("katherine").target_id) == "slime_b", "dropping on an enemy sets an attack relationship")
+	_check(not b.guard_assignments.has("katherine") and b.guard_assignments.has("judith"), "switching Katherine to attack leaves Judith as Greta's only guard")
+	var ri_press2 := InputEventMouseButton.new()
+	ri_press2.button_index = MOUSE_BUTTON_LEFT; ri_press2.pressed = true; ri_press2.position = g.pos
+	b._unhandled_input(ri_press2)
+	var ri_motion2 := InputEventMouseMotion.new()
+	ri_motion2.position = jud.pos
+	b._unhandled_input(ri_motion2)
+	var ri_release2 := InputEventMouseButton.new()
+	ri_release2.button_index = MOUSE_BUTTON_LEFT; ri_release2.pressed = false; ri_release2.position = jud.pos
+	b._unhandled_input(ri_release2)
+	_check(str(b.relations.get_link("greta").kind) == "guard" and str(b.relations.get_link("greta").target_id) == "judith", "dropping Greta's arrow on Judith sets a guard relationship")
+	var ri_blank := Vector2(600.0, 500.0)
+	var ri_press3 := InputEventMouseButton.new()
+	ri_press3.button_index = MOUSE_BUTTON_LEFT; ri_press3.pressed = true; ri_press3.position = g.pos
+	b._unhandled_input(ri_press3)
+	var ri_motion3 := InputEventMouseMotion.new()
+	ri_motion3.position = ri_blank
+	b._unhandled_input(ri_motion3)
+	_check(b._relation_drag_source == "greta" and b._relation_hover_target == "", "over blank space the drag stays active with no target (dashed cancel preview)")
+	var ri_release3 := InputEventMouseButton.new()
+	ri_release3.button_index = MOUSE_BUTTON_LEFT; ri_release3.pressed = false; ri_release3.position = ri_blank
+	b._unhandled_input(ri_release3)
+	_check(not b.relations.has_link("greta"), "releasing on blank space cancels Greta's relationship")
+	var ri_kb_link: Dictionary = {}
+	for ri_link in b._live_relation_links():
+		if str(ri_link.source_id) == "katherine": ri_kb_link = ri_link
+	var ri_kb_curve: Array[Vector2] = b._relation_curve_for(ri_kb_link)
+	var ri_grab := Vector2.ZERO
+	var ri_found_grab := false
+	for ri_pt in ri_kb_curve:
+		if b._pick_any_unit_at(ri_pt, 30.0) == "" and b._relation_arrow_source_at(ri_pt) == "katherine":
+			ri_grab = ri_pt; ri_found_grab = true; break
+	_check(ri_found_grab, "Katherine's attack arrow has a curved shaft that can be grabbed away from unit centres")
+	if ri_found_grab:
+		var ri_press4 := InputEventMouseButton.new()
+		ri_press4.button_index = MOUSE_BUTTON_LEFT; ri_press4.pressed = true; ri_press4.position = ri_grab
+		b._unhandled_input(ri_press4)
+		_check(b._relation_drag_source == "katherine", "pressing the arrow shaft grabs that relationship")
+		var ri_motion4 := InputEventMouseMotion.new()
+		ri_motion4.position = ri_blank
+		b._unhandled_input(ri_motion4)
+		var ri_release4 := InputEventMouseButton.new()
+		ri_release4.button_index = MOUSE_BUTTON_LEFT; ri_release4.pressed = false; ri_release4.position = ri_blank
+		b._unhandled_input(ri_release4)
+		_check(not b.relations.has_link("katherine"), "dragging an arrow shaft to blank space cancels Katherine's relationship")
+	# A plain click without dragging must not erase Judith's guard command.
+	var ri_press5 := InputEventMouseButton.new()
+	ri_press5.button_index = MOUSE_BUTTON_LEFT; ri_press5.pressed = true; ri_press5.position = jud.pos
+	b._unhandled_input(ri_press5)
+	var ri_release5 := InputEventMouseButton.new()
+	ri_release5.button_index = MOUSE_BUTTON_LEFT; ri_release5.pressed = false; ri_release5.position = jud.pos
+	b._unhandled_input(ri_release5)
+	_check(str(b.relations.get_link("judith").kind) == "guard" and str(b.relations.get_link("judith").target_id) == "greta", "a click without dragging does not cancel Judith's guard command")
+
+	# --- Precomputed action order -----------------------------------------
+	b = await _load_arena()
 	var first_order: Array[String] = _copy_order(b.order_queue)
 	_check(first_order.size() == order_n and first_order[0] == "katherine", "battle starts with a 15-step precomputed order whose first actor is Katherine")
 	b._advance_gauges_for_turn(first_order[0])
@@ -416,8 +526,12 @@ func run() -> void:
 	# --- Full auto battle with a fixed seed ------------------------------
 	b = await _load_arena()
 	b.set_battle_seed(20260101)
+	_check(b.mode == "deploy" and b.planning_phase == "", "a new run starts in deployment")
 	b.start_button.pressed.emit()
-	_check(b.mode == "battle", "start button switches to battle mode")
+	_check(b.mode == "deploy" and b.planning_phase == "initial" and b._relation_edit_active(), "first continue enters the pre-battle relationship setup")
+	_check(b.start_button.text == "继续 · 开战", "the pre-battle setup button offers the final continue")
+	b.start_button.pressed.emit()
+	_check(b.mode == "battle", "second continue starts the battle")
 	_check(b.greta_visual != null and b.katherine_visual != null and b.judith_visual != null, "visual controllers exist")
 	b.speed_button.pressed.emit()
 	_check(is_equal_approx(b.normal_speed, 2.0) and is_equal_approx(Engine.time_scale, 2.0), "speed button cycles to x2")
@@ -428,6 +542,23 @@ func run() -> void:
 	_check(b.paused and Engine.time_scale == 0.0 and b.pause_button.text == "继续", "pause button freezes battle time")
 	b.pause_button.pressed.emit()
 	_check(not b.paused and is_equal_approx(Engine.time_scale, 1.0) and b.pause_button.text == "暂停", "resume restores the battle speed")
+	Engine.time_scale = 6.0
+	var ri_space := InputEventKey.new()
+	ri_space.keycode = KEY_SPACE
+	ri_space.pressed = true
+	var ri_before_request: int = int(b.action_count)
+	b._unhandled_input(ri_space)
+	_check(b.pause_after_turn_requested and not b.tactical_pause and b.mode == "battle", "space schedules a tactical pause after the current turn, not immediately")
+	var ri_pause_start := Time.get_ticks_msec()
+	while not b.tactical_pause and b.mode == "battle" and Time.get_ticks_msec() - ri_pause_start < 8000:
+		await process_frame
+	_check(b.tactical_pause and b.mode == "battle" and not b._order_anim_active and b.actor == "" and b.action_count == ri_before_request, "the battle pauses at the end of the current turn after its order animation")
+	_check(b.start_button.visible and b.start_button.text == "继续战斗" and not b.speed_button.visible and not b.pause_button.visible, "tactical pause shows the continue button and hides speed controls")
+	var ri_paused_at: int = int(b.action_count)
+	await b._wait(0.25)
+	_check(b.action_count == ri_paused_at, "no further actions run while tactically paused")
+	b._unhandled_input(ri_space)
+	_check(not b.tactical_pause and b.mode == "battle" and not b.start_button.visible and b.speed_button.visible, "pressing space again resumes the battle")
 	Engine.time_scale = 6.0
 	var wall_start := Time.get_ticks_msec()
 	while b.mode == "battle" and Time.get_ticks_msec() - wall_start < 100000:
