@@ -12,6 +12,7 @@ const SlimeVisual = preload("res://scripts/slime_visual.gd")
 const DamageText = preload("res://scripts/damage_number.gd")
 const Relations = preload("res://scripts/combat_relations.gd")
 const RelationArrows = preload("res://scripts/relation_arrows.gd")
+const PauseOrnaments = preload("res://scripts/pause_ornaments.gd")
 const GRETA_TEXTURE = preload("res://assets/characters/greta.png")
 const JUDITH_TEXTURE = preload("res://assets/characters/judith.png")
 const CAT_SHEET = preload("res://assets/effects/cat_sheet.png")
@@ -44,6 +45,9 @@ var relations: RefCounted
 var planning_phase := "" # "" during deployment, "initial" during pre-battle command setup
 var tactical_pause := false
 var pause_after_turn_requested := false
+var pause_fx_amount := 0.0
+var _pause_exiting := false
+var _pause_fx_tween: Tween
 var _relation_drag_source := ""
 var _relation_drag_pos := Vector2.ZERO
 var _relation_drag_origin := Vector2.ZERO
@@ -1574,10 +1578,15 @@ func _should_show_relation_arrows() -> bool:
 func _draw_relation_arrows() -> void:
 	if not _should_show_relation_arrows():
 		return
+	var arrow_alpha := 1.0
+	if mode == "battle":
+		arrow_alpha = clampf(pause_fx_amount, 0.0, 1.0)
+	if arrow_alpha <= 0.001:
+		return
 	for link in _live_relation_links():
 		if str(link.source_id) == _relation_drag_source:
 			continue
-		_draw_relation_link(link, 1.0)
+		_draw_relation_link(link, arrow_alpha)
 	if _relation_drag_source != "":
 		_draw_relation_preview()
 
@@ -1649,6 +1658,8 @@ func _relation_source_at(point: Vector2) -> String:
 
 
 func _handle_relation_input(event: InputEvent) -> void:
+	if _pause_exiting:
+		return
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed:
 			_begin_relation_drag(event.position)
@@ -1808,17 +1819,40 @@ func _enter_tactical_pause() -> void:
 	restart_button.hide()
 	banner_text = "战术暂停 · 本回合已结束 · 拖动箭头调整关系"
 	_log("战术暂停：调整守护 / 攻击关系，按空格或「继续战斗」恢复。", Cfg.COLOR_GOLD)
+	_pause_exiting = false
+	start_button.disabled = false
+	# Entrance: fade in + slight outward-to-home scale for the props and border.
+	if _pause_fx_tween != null and _pause_fx_tween.is_valid():
+		_pause_fx_tween.kill()
+	pause_fx_amount = 0.0
+	_pause_fx_tween = create_tween()
+	_pause_fx_tween.set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
+	_pause_fx_tween.tween_property(self, "pause_fx_amount", 1.0, float(Cfg.PAUSE_FX_IN_TIME))
 	queue_redraw()
 
 
 func _resume_from_tactical_pause() -> void:
-	if not tactical_pause:
+	if not tactical_pause or _pause_exiting:
 		return
-	tactical_pause = false
+	# Exit: keep the battle frozen for a brief fade-out, then resume.
+	_pause_exiting = true
 	pause_after_turn_requested = false
 	_relation_drag_source = ""
 	_relation_hover_target = ""
+	start_button.disabled = true
+	if _pause_fx_tween != null and _pause_fx_tween.is_valid():
+		_pause_fx_tween.kill()
+	_pause_fx_tween = create_tween()
+	_pause_fx_tween.set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_IN)
+	_pause_fx_tween.tween_property(self, "pause_fx_amount", 0.0, float(Cfg.PAUSE_FX_OUT_TIME))
+	await _pause_fx_tween.finished
+	if not is_inside_tree():
+		return
+	tactical_pause = false
+	_pause_exiting = false
+	pause_fx_amount = 0.0
 	start_button.hide()
+	start_button.disabled = false
 	speed_button.show()
 	pause_button.show()
 	restart_button.show()
@@ -1835,6 +1869,10 @@ func _start_battle() -> void:
 	planning_phase = ""
 	tactical_pause = false
 	pause_after_turn_requested = false
+	pause_fx_amount = 0.0
+	_pause_exiting = false
+	if _pause_fx_tween != null and _pause_fx_tween.is_valid():
+		_pause_fx_tween.kill()
 	_relation_drag_source = ""
 	_relation_hover_target = ""
 	action_count = 0
@@ -2279,16 +2317,17 @@ func _make_pause_vignette() -> ImageTexture:
 	var w := 240
 	var h := 160
 	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
-	var teal := Color("26d8c4")
-	var gold := Color("ffbf55")
+	# Leather-brown / kraft-paper tones instead of the old teal-gold filter.
+	var umber := Color("7a5131")
+	var parchment := Color("d2ae7b")
 	for y in range(h):
 		for x in range(w):
 			var nx := (float(x) + 0.5) / float(w) * 2.0 - 1.0
 			var ny := (float(y) + 0.5) / float(h) * 2.0 - 1.0
 			var dist := sqrt(nx * nx + ny * ny)
-			var alpha := smoothstep(0.48, 1.15, dist) * 0.75
+			var alpha := smoothstep(0.48, 1.15, dist) * 0.72
 			var mix := clampf(0.5 + nx * 0.48 + ny * 0.16, 0.0, 1.0)
-			var col := gold.lerp(teal, mix)
+			var col := umber.lerp(parchment, mix)
 			col.a = alpha
 			img.set_pixel(x, y, col)
 	return ImageTexture.create_from_image(img)
@@ -2298,17 +2337,33 @@ func _draw_tactical_pause_filter() -> void:
 	# the world without reducing text contrast.  The middle stays untouched.
 	if not tactical_pause:
 		return
+	var fade := clampf(pause_fx_amount, 0.0, 1.0)
+	if fade <= 0.001:
+		return
 	if _pause_vignette == null:
 		_pause_vignette = _make_pause_vignette()
 	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
-	var breath := 0.86 + 0.14 * (0.5 + 0.5 * sin(dust_clock * 2.2))
+	var breath := (0.86 + 0.14 * (0.5 + 0.5 * sin(dust_clock * 2.2))) * fade
 	draw_texture_rect(_pause_vignette, Rect2(0.0, 0.0, 960.0, 640.0), false, Color(1.0, 1.0, 1.0, breath))
 	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+	# Procedural tabletop props sit between the vignette and the text HUD.
+	# On entry they settle from slightly outside the frame while fading in.
+	PauseOrnaments.opacity_scale = fade
+	var prop_scale := lerpf(1.045, 1.0, fade)
+	var prop_center := Vector2(480.0, 320.0)
+	draw_set_transform(prop_center * (1.0 - prop_scale), 0.0, Vector2(prop_scale, prop_scale))
+	PauseOrnaments.draw_all(self, dust_clock)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
+	PauseOrnaments.opacity_scale = 1.0
+
 
 func _draw_tactical_pause_frame(font: Font) -> void:
 	if not tactical_pause:
 		return
-	var inset := 6.0
+	var fade := clampf(pause_fx_amount, 0.0, 1.0)
+	if fade <= 0.001:
+		return
+	var inset := lerpf(28.0, 6.0, fade)
 	var x0 := inset
 	var y0 := inset
 	var x1 := 960.0 - inset
@@ -2328,25 +2383,25 @@ func _draw_tactical_pause_frame(font: Font) -> void:
 		var t := float(i) / float(per_edge)
 		points.append(Vector2(x0, lerpf(y1, y0, t)))
 	points.append(points[0])
-	var teal := Color("66e5d0")
-	var gold := Color("ffd27a")
+	var teal := Color("b0855d")
+	var gold := Color("f1d6a2")
 	var gradients := PackedColorArray()
 	var glow := PackedColorArray()
 	for i in range(points.size()):
 		var t := float(i) / float(points.size())
 		var mix := 0.5 + 0.5 * sin(TAU * (t * 2.0 + dust_clock * 0.32))
 		var col := teal.lerp(gold, mix)
-		col.a = 0.90
+		col.a = 0.90 * fade
 		gradients.append(col)
-		glow.append(Color(col.r, col.g, col.b, 0.16))
+		glow.append(Color(col.r, col.g, col.b, 0.16 * fade))
 	draw_polyline_colors(PackedVector2Array(points), glow, 20.0, true)
 	draw_polyline_colors(PackedVector2Array(points), gradients, 5.0, true)
 	# Small corner ornaments echo the arrow glow.
 	var corners: Array[Vector2] = [Vector2(x0 + 30.0, y0 + 30.0), Vector2(x1 - 30.0, y0 + 30.0), Vector2(x1 - 30.0, y1 - 30.0), Vector2(x0 + 30.0, y1 - 30.0)]
 	for corner in corners:
 		var c: Color = teal.lerp(gold, 0.5 + 0.5 * sin(dust_clock * 1.8 + corner.x * 0.01))
-		draw_arc(corner, 14.0, 0.0, TAU, 20, Color(c.r, c.g, c.b, 0.80), 2.0, true)
-		draw_circle(corner, 2.5, Color(c.r, c.g, c.b, 0.85))
+		draw_arc(corner, 14.0, 0.0, TAU, 20, Color(c.r, c.g, c.b, 0.80 * fade), 2.0, true)
+		draw_circle(corner, 2.5, Color(c.r, c.g, c.b, 0.85 * fade))
 
 func _draw_order_table(font: Font) -> void:
 	var panel_rect := Rect2(Cfg.ORDER_ORIGIN - Vector2(4.0, 4.0), Vector2(Cfg.ORDER_CELL_SIZE.x + 8.0, Cfg.ORDER_PREVIEW * Cfg.ORDER_CELL_SIZE.y + (Cfg.ORDER_PREVIEW - 1) * Cfg.ORDER_GAP.y + 8.0))

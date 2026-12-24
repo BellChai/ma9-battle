@@ -79,6 +79,9 @@ const GUARD_POINT_COUNT := 36
 const GUARD_WEIGHT_SIGMA := 35.0
 ## Press to schedule a tactical pause at the end of the current turn.
 const TACTICAL_PAUSE_KEY := KEY_SPACE
+## Short fade/slide transition for the tactical-pause filter and tabletop props.
+const PAUSE_FX_IN_TIME := 0.42
+const PAUSE_FX_OUT_TIME := 0.28
 
 ## Every attack has a range. range is center-to-center, in viewport pixels.
 ## The dragon ray's 99999 range means "the whole field": it is always in range

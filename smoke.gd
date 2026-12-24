@@ -559,11 +559,25 @@ func run() -> void:
 	_check(b.tactical_pause and b.mode == "battle" and not b._order_anim_active and b.actor == "" and b.action_count == ri_before_request, "the battle pauses at the end of the current turn after its order animation")
 	_check(b._should_show_relation_arrows(), "relationship arrows reappear in tactical pause")
 	_check(b.start_button.visible and b.start_button.text == "继续战斗" and not b.speed_button.visible and not b.pause_button.visible, "tactical pause shows the continue button and hides speed controls")
+	_check(b.pause_fx_amount < 0.999, "the pause filter begins with a short entrance transition")
 	var ri_paused_at: int = int(b.action_count)
-	await b._wait(0.25)
+	await b._wait(0.12)
+	_check(b.pause_fx_amount > 0.0 and b.pause_fx_amount < 0.999, "the pause filter is visibly mid-transition while fading in")
+	var ri_in_start := Time.get_ticks_msec()
+	while b.pause_fx_amount < 0.999 and Time.get_ticks_msec() - ri_in_start < 3000:
+		await process_frame
+	_check(b.pause_fx_amount >= 0.999 and b.tactical_pause, "the pause filter entrance completes at full strength")
 	_check(b.action_count == ri_paused_at, "no further actions run while tactically paused")
 	b._unhandled_input(ri_space)
-	_check(not b.tactical_pause and b.mode == "battle" and not b.start_button.visible and b.speed_button.visible, "pressing space again resumes the battle")
+	_check(b.tactical_pause and b._pause_exiting, "pressing space starts the filter exit before resuming")
+	var ri_exit_amount: float = float(b.pause_fx_amount)
+	await b._wait(0.08)
+	_check(b.pause_fx_amount < ri_exit_amount and b.pause_fx_amount > 0.0, "the pause filter fades out over multiple frames")
+	var ri_exit_start := Time.get_ticks_msec()
+	while b.tactical_pause and b.mode == "battle" and Time.get_ticks_msec() - ri_exit_start < 3000:
+		await process_frame
+	_check(not b.tactical_pause and b.mode == "battle" and not b.start_button.visible and b.speed_button.visible, "pressing space again resumes the battle after the exit transition")
+	_check(is_equal_approx(float(b.pause_fx_amount), 0.0) and not b._pause_exiting, "the pause filter exit transition has finished")
 	_check(not b._should_show_relation_arrows(), "relationship arrows are hidden again after resuming normal battle")
 	Engine.time_scale = 6.0
 	var wall_start := Time.get_ticks_msec()
