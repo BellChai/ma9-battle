@@ -67,6 +67,9 @@ func run() -> void:
 	var slot0: Rect2 = b._order_slot_rect(0)
 	var slot1: Rect2 = b._order_slot_rect(1)
 	_check(is_equal_approx(slot1.position.x, slot0.position.x) and slot1.position.y > slot0.position.y and slot1.position.x < Cfg.FIELD_RECT.position.x, "order rows form one vertical column on the left of the battlefield")
+	var ri_vignette_img: Image = b._pause_vignette.get_image()
+	_check(ri_vignette_img != null and ri_vignette_img.get_pixel(120, 80).a < 0.001 and ri_vignette_img.get_pixel(120, 0).a > 0.5, "tactical pause vignette is transparent in the centre and strong at the edges")
+	_check(not b._should_show_relation_arrows(), "relationship arrows are hidden before the pre-battle setup")
 
 	# --- Probability distributions (statistical, seeded) -------------------
 	b.set_battle_seed(20260101)
@@ -381,7 +384,7 @@ func run() -> void:
 	b = await _load_arena()
 	k = b._get_unit("katherine"); g = b._get_unit("greta"); jud = b._get_unit("judith"); sb = b._get_unit("slime_b")
 	b.start_button.pressed.emit()
-	_check(b.planning_phase == "initial" and b._relation_edit_active(), "the pre-battle relationship editor is active after the first continue")
+	_check(b.planning_phase == "initial" and b._relation_edit_active() and b._should_show_relation_arrows(), "the pre-battle relationship editor is active after the first continue and shows arrows")
 	var ri_press := InputEventMouseButton.new()
 	ri_press.button_index = MOUSE_BUTTON_LEFT; ri_press.pressed = true; ri_press.position = k.pos
 	b._unhandled_input(ri_press)
@@ -532,6 +535,7 @@ func run() -> void:
 	_check(b.start_button.text == "继续 · 开战", "the pre-battle setup button offers the final continue")
 	b.start_button.pressed.emit()
 	_check(b.mode == "battle", "second continue starts the battle")
+	_check(not b._should_show_relation_arrows(), "relationship arrows are hidden during normal battle")
 	_check(b.greta_visual != null and b.katherine_visual != null and b.judith_visual != null, "visual controllers exist")
 	b.speed_button.pressed.emit()
 	_check(is_equal_approx(b.normal_speed, 2.0) and is_equal_approx(Engine.time_scale, 2.0), "speed button cycles to x2")
@@ -553,12 +557,14 @@ func run() -> void:
 	while not b.tactical_pause and b.mode == "battle" and Time.get_ticks_msec() - ri_pause_start < 8000:
 		await process_frame
 	_check(b.tactical_pause and b.mode == "battle" and not b._order_anim_active and b.actor == "" and b.action_count == ri_before_request, "the battle pauses at the end of the current turn after its order animation")
+	_check(b._should_show_relation_arrows(), "relationship arrows reappear in tactical pause")
 	_check(b.start_button.visible and b.start_button.text == "继续战斗" and not b.speed_button.visible and not b.pause_button.visible, "tactical pause shows the continue button and hides speed controls")
 	var ri_paused_at: int = int(b.action_count)
 	await b._wait(0.25)
 	_check(b.action_count == ri_paused_at, "no further actions run while tactically paused")
 	b._unhandled_input(ri_space)
 	_check(not b.tactical_pause and b.mode == "battle" and not b.start_button.visible and b.speed_button.visible, "pressing space again resumes the battle")
+	_check(not b._should_show_relation_arrows(), "relationship arrows are hidden again after resuming normal battle")
 	Engine.time_scale = 6.0
 	var wall_start := Time.get_ticks_msec()
 	while b.mode == "battle" and Time.get_ticks_msec() - wall_start < 100000:

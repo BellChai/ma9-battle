@@ -80,6 +80,7 @@ var _dragon_origin := Vector2.ZERO
 var _dragon_dir := Vector2.RIGHT
 var _light_fx: Array[Dictionary] = []
 var _heal_fx: Array[Dictionary] = []
+var _pause_vignette: ImageTexture
 
 # UI
 var ui_layer: CanvasLayer
@@ -99,6 +100,7 @@ var paused := false
 func _ready() -> void:
 	Engine.time_scale = 1.0
 	rng.randomize()
+	_pause_vignette = _make_pause_vignette()
 	_setup_units()
 	relations = Relations.new()
 	_load_default_relations()
@@ -1564,17 +1566,18 @@ func _draw_relation_link(link: Dictionary, alpha: float) -> void:
 	_draw_relation_label("%s %s" % [_relation_label(kind), str(target.name)], label_pos, label_color, alpha)
 
 
+func _should_show_relation_arrows() -> bool:
+	# Arrows are an editing / planning aid only; normal battle stays clean.
+	return relations != null and _relation_edit_active()
+
+
 func _draw_relation_arrows() -> void:
-	if relations == null:
+	if not _should_show_relation_arrows():
 		return
-	if not (mode == "battle" or (mode == "deploy" and planning_phase == "initial")):
-		return
-	var editing := _relation_edit_active()
-	var master_alpha := 1.0 if editing else 0.40
 	for link in _live_relation_links():
 		if str(link.source_id) == _relation_drag_source:
 			continue
-		_draw_relation_link(link, master_alpha)
+		_draw_relation_link(link, 1.0)
 	if _relation_drag_source != "":
 		_draw_relation_preview()
 
@@ -1973,6 +1976,7 @@ func _draw() -> void:
 	_draw_all_units()
 	_draw_relation_arrows()
 	_draw_foreground_effects()
+	_draw_tactical_pause_filter()
 	if mode != "deploy" or planning_phase == "initial":
 		_draw_status_bars(font)
 	_draw_order_table(font)
@@ -2268,12 +2272,42 @@ func _draw_order_token(font: Font, unit_id: String, slot_pos: Vector2, alpha: fl
 	draw_string(font, slot_pos + Vector2(30.0, 17.0), str(unit.name), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, Color(0.96, 0.91, 0.84, alpha))
 
 
+func _make_pause_vignette() -> ImageTexture:
+	# A low-resolution radial vignette stretched over the viewport: fully clear
+	# in the centre and saturated teal/gold toward every screen edge.  It is a
+	# static texture; the frame adds a gentle breathing modulation while paused.
+	var w := 240
+	var h := 160
+	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	var teal := Color("26d8c4")
+	var gold := Color("ffbf55")
+	for y in range(h):
+		for x in range(w):
+			var nx := (float(x) + 0.5) / float(w) * 2.0 - 1.0
+			var ny := (float(y) + 0.5) / float(h) * 2.0 - 1.0
+			var dist := sqrt(nx * nx + ny * ny)
+			var alpha := smoothstep(0.48, 1.15, dist) * 0.75
+			var mix := clampf(0.5 + nx * 0.48 + ny * 0.16, 0.0, 1.0)
+			var col := gold.lerp(teal, mix)
+			col.a = alpha
+			img.set_pixel(x, y, col)
+	return ImageTexture.create_from_image(img)
+
+func _draw_tactical_pause_filter() -> void:
+	# Drawn after the battlefield and before all text HUD, so the tint colours
+	# the world without reducing text contrast.  The middle stays untouched.
+	if not tactical_pause:
+		return
+	if _pause_vignette == null:
+		_pause_vignette = _make_pause_vignette()
+	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	var breath := 0.86 + 0.14 * (0.5 + 0.5 * sin(dust_clock * 2.2))
+	draw_texture_rect(_pause_vignette, Rect2(0.0, 0.0, 960.0, 640.0), false, Color(1.0, 1.0, 1.0, breath))
+	texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+
 func _draw_tactical_pause_frame(font: Font) -> void:
 	if not tactical_pause:
 		return
-	# A lightly tinted screen plus a breathing gradient border makes the
-	# tactical pause unmistakable without hiding the battlefield.
-	draw_rect(Rect2(0.0, 0.0, 960.0, 640.0), Color(0.03, 0.05, 0.09, 0.06))
 	var inset := 6.0
 	var x0 := inset
 	var y0 := inset
